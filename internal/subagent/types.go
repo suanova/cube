@@ -11,6 +11,8 @@ import (
 
 	"github.com/genai-io/san/internal/core"
 	"github.com/genai-io/san/internal/llm"
+	"github.com/genai-io/san/internal/tool"
+	"github.com/genai-io/san/internal/tool/toolresult"
 	"gopkg.in/yaml.v3"
 )
 
@@ -92,14 +94,6 @@ func (r ToolRule) Rule() string {
 // calls whose arguments match the pattern.
 type ToolList []ToolRule
 
-func ToolNames(names ...string) ToolList {
-	tools := make(ToolList, 0, len(names))
-	for _, name := range names {
-		tools = append(tools, ToolRule{Name: name})
-	}
-	return tools
-}
-
 func (t ToolList) Names() []string {
 	if t == nil {
 		return nil
@@ -138,26 +132,24 @@ func (t ToolList) DisplayNames() []string {
 	return names
 }
 
-// ConstrainedDisplayNames returns only rules with parameter constraints,
-// for surfacing in the agent's system prompt.
-func (t ToolList) ConstrainedDisplayNames() []string {
-	names := make([]string, 0, len(t))
-	for _, rule := range t {
-		if rule.Pattern == "" {
-			continue
-		}
-		names = append(names, rule.Rule())
-	}
-	return names
-}
-
 func (t ToolList) HasName(name string) bool {
 	for _, rule := range t {
-		if rule.Name == name {
+		if rule.names(name) {
 			return true
 		}
 	}
 	return false
+}
+
+// names reports whether the rule is about the tool called name. A bare Bash
+// or PowerShell names the shell tool, whichever the platform has, so an agent
+// written for one shell keeps its shell on the other; a rule with a pattern
+// is that shell's syntax and names only its own tool.
+func (r ToolRule) names(name string) bool {
+	if r.Name == name {
+		return true
+	}
+	return r.Pattern == "" && tool.IsShellTool(r.Name) && tool.IsShellTool(name)
 }
 
 func (t ToolList) HasPattern(name string) bool {
@@ -175,6 +167,7 @@ func (t ToolList) HasPattern(name string) bool {
 //   - sequence map:   [{name: Bash, pattern: "git diff*"}]
 //   - mapping:        {Read: true, Bash: "git diff*"}
 func (t *ToolList) UnmarshalYAML(value *yaml.Node) error {
+	*t = ToolList{} // An explicitly empty list must not inherit all tools.
 	switch value.Kind {
 	case yaml.ScalarNode:
 		for p := range strings.SplitSeq(value.Value, ",") {
@@ -351,25 +344,27 @@ func (c *AgentConfig) GetSystemPrompt() string {
 
 // AgentResult contains the result of an agent execution
 type AgentResult struct {
-	AgentID        string
-	AgentName      string
-	Model          string
-	Success        bool
-	Content        string
-	TranscriptPath string
-	Messages       []core.Message
-	StepCount      int
-	ToolUses       int
-	TokenUsage     llm.Usage
-	Duration       time.Duration
-	Activity       []string
-	Error          string
+	SourceMessageSeq uint64
+	Identity         toolresult.AgentIdentity
+	AgentID          string
+	AgentName        string
+	Model            string
+	Success          bool
+	Content          string
+	TranscriptPath   string
+	Messages         []core.Message
+	StepCount        int
+	ToolUses         int
+	TokenUsage       llm.Usage
+	Duration         time.Duration
+	Activity         []string
+	Error            string
 }
 
 const (
 	baseAgentDescription = "Subagent for research and implementation tasks."
 
-	// defaultMaxSteps is both the default and minimum number of LLM inference steps.
+	// defaultMaxSteps applies when no positive inference-step budget is set.
 	defaultMaxSteps = 500
 )
 

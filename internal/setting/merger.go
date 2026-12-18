@@ -15,16 +15,38 @@ func mergeSettings(base, overlay *Data) *Data {
 	result := NewData()
 	result.Permissions = mergePermissions(base.Permissions, overlay.Permissions)
 	result.Model = coalesce(overlay.Model, base.Model)
+	result.SubagentModel = coalesce(overlay.SubagentModel, base.SubagentModel)
 	result.Theme = coalesce(overlay.Theme, base.Theme)
 	result.Hooks = mergeHooks(base.Hooks, overlay.Hooks)
 	result.Env = mergeMaps(base.Env, overlay.Env)
 	result.EnabledPlugins = mergeMaps(base.EnabledPlugins, overlay.EnabledPlugins)
 	result.DisabledTools = mergeMaps(base.DisabledTools, overlay.DisabledTools)
 	result.SearchProvider = coalesce(overlay.SearchProvider, base.SearchProvider)
-	result.AllowBypass = coalesceBool(overlay.AllowBypass, base.AllowBypass)
-	result.ContextBar = coalesceBool(overlay.ContextBar, base.ContextBar)
+	result.StreamFirstChunkTimeout = coalesce(overlay.StreamFirstChunkTimeout, base.StreamFirstChunkTimeout)
+	result.StreamIdleTimeout = coalesce(overlay.StreamIdleTimeout, base.StreamIdleTimeout)
+	result.HookUITimeout = coalesce(overlay.HookUITimeout, base.HookUITimeout)
+	result.AllowBypass = coalescePtr(overlay.AllowBypass, base.AllowBypass)
+	result.AutoUpdate = coalescePtr(overlay.AutoUpdate, base.AutoUpdate)
+	result.AutoMemory = coalescePtr(overlay.AutoMemory, base.AutoMemory)
+	result.AutoMemoryDirectory = coalesce(overlay.AutoMemoryDirectory, base.AutoMemoryDirectory)
+	result.MemoryRecallLookup = base.MemoryRecallLookup
+	if overlay.MemoryRecallLookup != "" {
+		result.MemoryRecallLookup = overlay.MemoryRecallLookup
+	}
+	result.MemoryRecallTimeout = coalesce(overlay.MemoryRecallTimeout, base.MemoryRecallTimeout)
+	result.MemoryPreviewLines = coalesceInt(overlay.MemoryPreviewLines, base.MemoryPreviewLines)
+	result.MemoryPreviewKB = coalesceInt(overlay.MemoryPreviewKB, base.MemoryPreviewKB)
+	result.MemoryUpdate = coalescePtr(overlay.MemoryUpdate, base.MemoryUpdate)
+	result.Compaction = cloneCompactionPolicy(coalescePtr(overlay.Compaction, base.Compaction))
+	result.ContextBar = coalescePtr(overlay.ContextBar, base.ContextBar)
+	result.GitBar = coalescePtr(overlay.GitBar, base.GitBar)
+	result.ThinkingDisplay = coalesce(overlay.ThinkingDisplay, base.ThinkingDisplay)
+	result.BashPreviewLines = coalescePtr(overlay.BashPreviewLines, base.BashPreviewLines)
+	result.AgentPreviewLines = coalescePtr(overlay.AgentPreviewLines, base.AgentPreviewLines)
 	result.Persona = coalesce(overlay.Persona, base.Persona)
-	result.SelfLearn = mergeSelfLearn(base.SelfLearn, overlay.SelfLearn)
+	result.AutoSkill = mergeAutoSkill(base.AutoSkill, overlay.AutoSkill)
+	result.SkillUpdate = coalescePtr(overlay.SkillUpdate, base.SkillUpdate)
+	result.Recap = mergeRecap(base.Recap, overlay.Recap)
 	result.AutoPilot = mergeAutoPilot(base.AutoPilot, overlay.AutoPilot)
 	result.LastOperationMode = coalesce(overlay.LastOperationMode, base.LastOperationMode)
 
@@ -38,16 +60,17 @@ func mergeSettings(base, overlay *Data) *Data {
 // entire autoPilot block is dropped on every Load and every save.
 func mergeAutoPilot(base, overlay AutoPilotSettings) AutoPilotSettings {
 	return AutoPilotSettings{
-		Model:            coalesce(overlay.Model, base.Model),
-		SystemPrompt:     coalesce(overlay.SystemPrompt, base.SystemPrompt),
-		SystemPromptFile: coalesce(overlay.SystemPromptFile, base.SystemPromptFile),
-		Mission:          coalesce(overlay.Mission, base.Mission),
-		MaxContinuations: coalesceInt(overlay.MaxContinuations, base.MaxContinuations),
+		Model:             coalesce(overlay.Model, base.Model),
+		ThinkingEffort:    coalesce(overlay.ThinkingEffort, base.ThinkingEffort),
+		SystemPrompt:      coalesce(overlay.SystemPrompt, base.SystemPrompt),
+		SystemPromptFile:  coalesce(overlay.SystemPromptFile, base.SystemPromptFile),
+		Mission:           coalesce(overlay.Mission, base.Mission),
+		MaxContinuations:  coalesceInt(overlay.MaxContinuations, base.MaxContinuations),
+		RecapAfterMinutes: coalesceInt(overlay.RecapAfterMinutes, base.RecapAfterMinutes),
 		Steers: SteerSettings{
-			Suggest:    coalesceBool(overlay.Steers.Suggest, base.Steers.Suggest),
-			Permission: coalesceBool(overlay.Steers.Permission, base.Steers.Permission),
+			Suggest:    coalescePtr(overlay.Steers.Suggest, base.Steers.Suggest),
+			Permission: coalescePtr(overlay.Steers.Permission, base.Steers.Permission),
 			BashPrompt: overlay.Steers.BashPrompt || base.Steers.BashPrompt,
-			Skill:      overlay.Steers.Skill || base.Steers.Skill,
 			Question:   overlay.Steers.Question || base.Steers.Question,
 			TurnEnd:    overlay.Steers.TurnEnd || base.Steers.TurnEnd,
 		},
@@ -72,18 +95,11 @@ func ApplyPersonaOverlay(base, overlay *Data) *Data {
 	return mergeSettings(base, ov)
 }
 
-// mergeSelfLearn does a field-level merge of the L1 configuration: integers
-// coalesce (non-zero wins), bools OR (deny-anywhere or enable-anywhere
-// wins, matching the safety bias of layered config). Without this the
-// entire selfLearn block is dropped on every Load and every save.
-func mergeSelfLearn(base, overlay SelfLearnSettings) SelfLearnSettings {
-	return SelfLearnSettings{
-		Memory: SelfLearnMemory{
-			Enabled: overlay.Memory.Enabled || base.Memory.Enabled,
-			MaxKB:   coalesceInt(overlay.Memory.MaxKB, base.Memory.MaxKB),
-			Path:    coalesce(overlay.Memory.Path, base.Memory.Path),
-		},
-		Skills: SelfLearnSkills{
+// mergeAutoSkill keeps denies from either layer; the higher layer supplies
+// the strategy when non-empty. Key migration happens before layering.
+func mergeAutoSkill(base, overlay AutoSkillSettings) AutoSkillSettings {
+	return AutoSkillSettings{
+		Skills: AutoSkillPermissions{
 			DenyCreate: overlay.Skills.DenyCreate || base.Skills.DenyCreate,
 			DenyUpdate: overlay.Skills.DenyUpdate || base.Skills.DenyUpdate,
 			DenyDelete: overlay.Skills.DenyDelete || base.Skills.DenyDelete,
@@ -140,7 +156,10 @@ func coalesce(a, b string) string {
 	return b
 }
 
-func coalesceBool(a, b *bool) *bool {
+// coalescePtr picks the overlay's value when explicitly set. An explicit false
+// or 0 must survive — that is a real choice, not an absent value, which is the
+// whole reason these fields are pointers.
+func coalescePtr[T any](a, b *T) *T {
 	if a != nil {
 		return a
 	}

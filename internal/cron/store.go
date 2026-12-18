@@ -3,18 +3,16 @@ package cron
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"hash/fnv"
-	"os"
 	"sort"
 	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
-	"github.com/genai-io/san/internal/atomicfile"
-	"github.com/genai-io/san/internal/log"
+	"github.com/genai-io/san/internal/infra/atomicfile"
+	"github.com/genai-io/san/internal/infra/log"
 )
 
 const (
@@ -41,28 +39,28 @@ type Job struct {
 	LastFired  time.Time `json:"lastFired"`  // last time this job fired
 	FiredCount int       `json:"firedCount"` // total times fired
 
-	expr *expression // parsed expression (not serialized)
+	expr     *expression // parsed expression (not serialized)
+	loopDays int         // anchored calendar interval for session-only loops
+	loopBase time.Time   // unjittered scheduled occurrence
 }
 
 // Scheduler manages cron jobs with thread-safe access.
 // Session-only jobs are cleared when the process exits.
 // Durable jobs persist to storagePath across sessions.
 type Scheduler struct {
-	mu          sync.RWMutex
-	jobs        map[string]*Job
-	storagePath string // file path for durable job persistence (empty = disabled)
-	// knownDurable records every durable job id this process has held, so a
-	// save can tell "I removed this" from "another instance created it". The
-	// storage file is per-project, not per-process, and two san windows open on
-	// one repo share it.
-	knownDurable map[string]bool
+	mu             sync.RWMutex
+	jobs           map[string]*Job
+	storagePath    string // file path for durable job persistence (empty = disabled)
+	knownDurable   map[string]bool
+	durableChanges map[string]bool // true: upsert, false: delete
 }
 
 // NewScheduler creates a new in-memory *Scheduler.
 func NewScheduler() *Scheduler {
 	return &Scheduler{
-		jobs:         make(map[string]*Job),
-		knownDurable: make(map[string]bool),
+		jobs:           make(map[string]*Job),
+		knownDurable:   make(map[string]bool),
+		durableChanges: make(map[string]bool),
 	}
 }
 
@@ -73,39 +71,49 @@ func (s *Scheduler) Create(cronExpr, prompt string, recurring, durable bool) (*J
 		return nil, err
 	}
 
-	now := time.Now()
+	return s.create(Job{Cron: cronExpr, Prompt: prompt, Recurring: recurring, Durable: durable, expr: expr})
+}
 
+// CreateLoop installs a parsed, session-only slash-command schedule.
+func (s *Scheduler) CreateLoop(cmd LoopCommand) (*Job, error) {
+	if cmd.deadline.IsZero() {
+		return s.Create(cmd.Cron, cmd.Prompt, true, false)
+	}
+	return s.create(Job{Cron: cmd.Human, Prompt: cmd.Prompt, NextFire: cmd.deadline, Recurring: cmd.days > 0, loopDays: cmd.days, loopBase: cmd.deadline})
+}
+
+func (s *Scheduler) create(spec Job) (*Job, error) {
+	now := time.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	if len(s.jobs) >= maxJobs {
 		return nil, fmt.Errorf("cron: maximum number of jobs (%d) reached", maxJobs)
 	}
-
-	expiresAt := time.Time{}
-	if recurring {
-		expiresAt = now.Add(defaultExpiry)
+	job := &spec
+	job.ID = generateID()
+	job.CreatedAt = now
+	if job.Recurring {
+		job.ExpiresAt = now.Add(defaultExpiry)
 	}
-
-	job := &Job{
-		ID:        generateID(),
-		Cron:      cronExpr,
-		Prompt:    prompt,
-		Recurring: recurring,
-		Durable:   durable,
-		CreatedAt: now,
-		ExpiresAt: expiresAt,
-		expr:      expr,
+	if job.loopDays > 0 {
+		job.NextFire = job.jitteredLoopBase()
+	} else if job.expr != nil {
+		job.NextFire = computeNextFire(job.expr, now, job.ID, job.Recurring)
 	}
-	job.NextFire = computeNextFire(expr, now, job.ID, recurring)
 	if job.NextFire.IsZero() {
-		return nil, fmt.Errorf("cron: no valid fire time found for %q", cronExpr)
+		return nil, fmt.Errorf("cron: no valid fire time found for %q", job.Cron)
 	}
 
 	s.jobs[job.ID] = job
 
-	if durable {
-		s.saveDurableLocked()
+	if job.Durable {
+		s.durableChanges[job.ID] = true
+		if err := s.saveDurableLocked(); err != nil {
+			delete(s.jobs, job.ID)
+			delete(s.durableChanges, job.ID)
+			return nil, err
+		}
 	}
 
 	return job, nil
@@ -120,11 +128,20 @@ func (s *Scheduler) Delete(id string) error {
 	if !ok {
 		return fmt.Errorf("cron: job %q not found", id)
 	}
-	wasDurable := job.Durable
+	previousChange, hadChange := s.durableChanges[id]
 	delete(s.jobs, id)
 
-	if wasDurable {
-		s.saveDurableLocked()
+	if job.Durable {
+		s.durableChanges[id] = false
+		if err := s.saveDurableLocked(); err != nil {
+			s.jobs[id] = job
+			if hadChange {
+				s.durableChanges[id] = previousChange
+			} else {
+				delete(s.durableChanges, id)
+			}
+			return err
+		}
 	}
 	return nil
 }
@@ -155,6 +172,8 @@ func (s *Scheduler) Empty() bool {
 
 // Tick checks all jobs and returns prompts for any that should fire now.
 // It advances fired jobs to their next fire time or removes one-shot/expired jobs.
+// A due durable job is claimed under the shared file's lock first, so when
+// several windows share the file only one of them fires it.
 func (s *Scheduler) Tick() []FiredJob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -162,15 +181,12 @@ func (s *Scheduler) Tick() []FiredJob {
 	now := time.Now()
 	var fired []FiredJob
 	var toDelete []string
-	changed := false
+	var dueDurable []*Job
 
 	for _, job := range s.jobs {
 		// Check expiry
 		if !job.ExpiresAt.IsZero() && now.After(job.ExpiresAt) {
 			toDelete = append(toDelete, job.ID)
-			if job.Durable {
-				changed = true
-			}
 			continue
 		}
 
@@ -178,44 +194,101 @@ func (s *Scheduler) Tick() []FiredJob {
 		if now.Before(job.NextFire) {
 			continue
 		}
-
-		fired = append(fired, FiredJob{
-			ID:     job.ID,
-			Prompt: job.Prompt,
-		})
-
-		job.LastFired = now
-		job.FiredCount++
-		if job.Durable {
-			changed = true
+		if job.Durable && s.storagePath != "" {
+			dueDurable = append(dueDurable, job)
+			continue
 		}
+		fired, toDelete = s.fire(job, now, fired, toDelete)
+	}
 
-		if !job.Recurring {
-			toDelete = append(toDelete, job.ID)
-		} else {
-			if job.expr == nil {
-				if expr, err := parse(job.Cron); err == nil {
-					job.expr = expr
-				} else {
-					// Can't compute next fire — delete to prevent infinite fire loop
-					toDelete = append(toDelete, job.ID)
+	if len(dueDurable) > 0 {
+		claimed := false
+		err := s.saveDurableWith(func(onDisk map[string]*Job) {
+			claimed = true
+			for _, job := range dueDurable {
+				d := onDisk[job.ID]
+				if d == nil {
+					delete(s.jobs, job.ID)
+					delete(s.durableChanges, job.ID)
 					continue
 				}
+				job.LastFired, job.FiredCount = d.LastFired, d.FiredCount
+				if !d.NextFire.IsZero() {
+					job.NextFire = d.NextFire
+				}
+				if now.Before(job.NextFire) {
+					delete(s.durableChanges, job.ID)
+					continue
+				}
+				fired, toDelete = s.fire(job, now, fired, toDelete)
 			}
-			if job.expr != nil {
-				job.NextFire = computeNextFire(job.expr, now, job.ID, true)
+			s.deleteJobsLocked(toDelete)
+			toDelete = nil
+		})
+		if err != nil {
+			log.Logger().Error("cron: claim durable jobs", zap.Error(err))
+		}
+		if !claimed {
+			// The shared file is unavailable: firing is better than losing the job.
+			for _, job := range dueDurable {
+				fired, toDelete = s.fire(job, now, fired, toDelete)
 			}
 		}
 	}
 
-	for _, id := range toDelete {
-		delete(s.jobs, id)
-	}
-	if changed {
-		s.saveDurableLocked()
+	s.deleteJobsLocked(toDelete)
+	if err := s.saveDurableLocked(); err != nil {
+		log.Logger().Error("cron: persist durable jobs", zap.Error(err))
 	}
 
 	return fired
+}
+
+// fire records that job fired at now and schedules its next run, queueing a
+// finished job on toDelete.
+func (s *Scheduler) fire(job *Job, now time.Time, fired []FiredJob, toDelete []string) ([]FiredJob, []string) {
+	fired = append(fired, FiredJob{
+		ID:     job.ID,
+		Prompt: job.Prompt,
+	})
+
+	job.LastFired = now
+	job.FiredCount++
+	if job.Durable {
+		s.durableChanges[job.ID] = true
+	}
+
+	if !job.Recurring {
+		return fired, append(toDelete, job.ID)
+	}
+	if job.loopDays > 0 {
+		for {
+			job.loopBase = job.loopBase.AddDate(0, 0, job.loopDays)
+			job.NextFire = job.jitteredLoopBase()
+			if job.NextFire.After(now) {
+				return fired, toDelete
+			}
+		}
+	}
+	if job.expr == nil {
+		expr, err := parse(job.Cron)
+		if err != nil {
+			// Can't compute next fire — delete to prevent infinite fire loop
+			return fired, append(toDelete, job.ID)
+		}
+		job.expr = expr
+	}
+	job.NextFire = computeNextFire(job.expr, now, job.ID, true)
+	return fired, toDelete
+}
+
+func (s *Scheduler) deleteJobsLocked(ids []string) {
+	for _, id := range ids {
+		if job := s.jobs[id]; job != nil && job.Durable {
+			s.durableChanges[id] = false
+		}
+		delete(s.jobs, id)
+	}
 }
 
 // FiredJob is returned by Tick when a job fires.
@@ -224,77 +297,25 @@ type FiredJob struct {
 	Prompt string
 }
 
-// Add adds a pre-built job to the store, satisfying the Service interface.
-// The job must have a valid cron expression in the Cron field.
-func (s *Scheduler) Add(job Job) error {
-	expr, err := parse(job.Cron)
-	if err != nil {
-		return err
-	}
-
-	now := time.Now()
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if len(s.jobs) >= maxJobs {
-		return fmt.Errorf("cron: maximum number of jobs (%d) reached", maxJobs)
-	}
-
-	j := &Job{
-		ID:        job.ID,
-		Cron:      job.Cron,
-		Prompt:    job.Prompt,
-		Recurring: job.Recurring,
-		Durable:   job.Durable,
-		CreatedAt: now,
-		ExpiresAt: job.ExpiresAt,
-		expr:      expr,
-	}
-	if j.ID == "" {
-		j.ID = generateID()
-	}
-	if j.Recurring && j.ExpiresAt.IsZero() {
-		j.ExpiresAt = now.Add(defaultExpiry)
-	}
-	j.NextFire = computeNextFire(expr, now, j.ID, j.Recurring)
-	if j.NextFire.IsZero() {
-		return fmt.Errorf("cron: no valid fire time found for %q", job.Cron)
-	}
-
-	s.jobs[j.ID] = j
-
-	if j.Durable {
-		s.saveDurableLocked()
-	}
-	return nil
-}
-
 // Remove removes a job by ID, satisfying the Service interface.
 // Returns true if the job was found and removed.
 func (s *Scheduler) Remove(id string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	job, ok := s.jobs[id]
-	if !ok {
-		return false
-	}
-	wasDurable := job.Durable
-	delete(s.jobs, id)
-
-	if wasDurable {
-		s.saveDurableLocked()
-	}
-	return true
+	return s.Delete(id) == nil
 }
 
 // Reset removes all jobs.
 func (s *Scheduler) Reset() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for id, job := range s.jobs {
+		if job.Durable {
+			s.durableChanges[id] = false
+		}
+	}
 	s.jobs = make(map[string]*Job)
-	s.saveDurableLocked()
+	if err := s.saveDurableLocked(); err != nil {
+		log.Logger().Error("cron: persist durable jobs", zap.Error(err))
+	}
 }
 
 // SetStoragePath sets the file path for durable job persistence.
@@ -303,35 +324,6 @@ func (s *Scheduler) SetStoragePath(path string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.storagePath = path
-}
-
-// foreignDurableLocked returns the durable jobs currently on disk that belong
-// to another instance: ones this process has never held. Read failures yield
-// nothing, which degrades to the previous behaviour rather than refusing the
-// save.
-func (s *Scheduler) foreignDurableLocked(mine []*Job) []*Job {
-	data, err := os.ReadFile(s.storagePath)
-	if err != nil {
-		return nil
-	}
-	var onDisk []*Job
-	if err := json.Unmarshal(data, &onDisk); err != nil {
-		return nil
-	}
-
-	held := make(map[string]bool, len(mine))
-	for _, job := range mine {
-		held[job.ID] = true
-	}
-
-	var foreign []*Job
-	for _, job := range onDisk {
-		if held[job.ID] || s.knownDurable[job.ID] {
-			continue
-		}
-		foreign = append(foreign, job)
-	}
-	return foreign
 }
 
 // LoadDurable reads durable jobs from the storage file and merges them into the store.
@@ -343,21 +335,16 @@ func (s *Scheduler) LoadDurable() error {
 		return nil
 	}
 
-	data, err := os.ReadFile(s.storagePath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return fmt.Errorf("cron: failed to read durable jobs: %w", err)
-	}
-
 	var jobs []*Job
-	if err := json.Unmarshal(data, &jobs); err != nil {
-		return fmt.Errorf("cron: failed to parse durable jobs: %w", err)
+	if err := atomicfile.ReadJSON(s.storagePath, &jobs); err != nil {
+		return fmt.Errorf("cron: load durable jobs: %w", err)
 	}
 
 	now := time.Now()
 	for _, job := range jobs {
+		if job == nil {
+			return fmt.Errorf("cron: null durable job")
+		}
 		// Skip expired jobs
 		if !job.ExpiresAt.IsZero() && now.After(job.ExpiresAt) {
 			continue
@@ -408,15 +395,20 @@ func computeNextFire(expr *expression, from time.Time, jobID string, recurring b
 }
 
 func computeRecurringJitter(expr *expression, base time.Time, jobID string) time.Duration {
-	period := estimateRecurringPeriod(expr, base)
+	return recurringJitter(estimateRecurringPeriod(expr, base), expr.Raw, base, jobID)
+}
+
+func (j *Job) jitteredLoopBase() time.Time {
+	period := j.loopBase.AddDate(0, 0, j.loopDays).Sub(j.loopBase)
+	return j.loopBase.Add(recurringJitter(period, j.Cron, j.loopBase, j.ID))
+}
+
+func recurringJitter(period time.Duration, schedule string, base time.Time, jobID string) time.Duration {
 	if period <= 0 {
 		return 0
 	}
 
-	maxJitter := period / 10
-	if maxJitter > maxRecurringJitter {
-		maxJitter = maxRecurringJitter
-	}
+	maxJitter := min(period/10, maxRecurringJitter)
 	if maxJitter <= 0 {
 		return 0
 	}
@@ -424,7 +416,7 @@ func computeRecurringJitter(expr *expression, base time.Time, jobID string) time
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(jobID))
 	_, _ = h.Write([]byte("|"))
-	_, _ = h.Write([]byte(expr.Raw))
+	_, _ = h.Write([]byte(schedule))
 	_, _ = h.Write([]byte("|"))
 	_, _ = h.Write([]byte(base.Format("2006-01-02T15:04")))
 
@@ -440,38 +432,67 @@ func estimateRecurringPeriod(expr *expression, base time.Time) time.Duration {
 	return next.Sub(base)
 }
 
-// saveDurableLocked writes this process's durable jobs, preserving any the
-// file holds that belong to another instance.
-//
-// The storage path is per-project, so two san windows open on one repo write
-// the same file. Writing only the in-memory view erased whatever the other
-// instance had added since this one booted — LoadDurable runs once, at
-// startup, so a job created in the other window was simply not in this view.
-// A durable job could vanish from disk without either user doing anything to
-// it.
-//
-// Jobs this process never knew about are carried over verbatim: their
-// schedule state belongs to the instance that owns them, and adopting them
-// into s.jobs would put them through LoadDurable's boot-time NextFire
-// recalculation, which is wrong mid-session. Jobs it did know about and no
-// longer holds were deliberately removed, so they stay removed.
-func (s *Scheduler) saveDurableLocked() {
+// Apply only local mutations to the latest shared file; stale jobs must not
+// undo another window's deletion or scheduling update.
+func (s *Scheduler) saveDurableLocked() error {
+	if len(s.durableChanges) == 0 {
+		return nil
+	}
+	return s.saveDurableWith(nil)
+}
+
+// saveDurableWith is saveDurableLocked with claim run on the file's current
+// jobs, under its lock, before the local changes are applied.
+func (s *Scheduler) saveDurableWith(claim func(onDisk map[string]*Job)) error {
 	if s.storagePath == "" {
-		return
+		return nil
 	}
-
-	var durable []*Job
-	for _, job := range s.jobs {
-		if job.Durable {
-			durable = append(durable, job)
-			s.knownDurable[job.ID] = true
+	return atomicfile.WithLock(s.storagePath+".lock", func() error {
+		var durable []*Job
+		if err := atomicfile.ReadJSON(s.storagePath, &durable); err != nil {
+			return err
 		}
-	}
-	durable = append(durable, s.foreignDurableLocked(durable)...)
-
-	if err := atomicfile.WriteJSON(s.storagePath, durable, 0o644); err != nil {
-		log.Logger().Error("cron: persist durable jobs", zap.Error(err))
-	}
+		onDisk := make(map[string]*Job, len(durable))
+		for _, job := range durable {
+			if job == nil {
+				return fmt.Errorf("cron: null durable job")
+			}
+			onDisk[job.ID] = job
+		}
+		if claim != nil {
+			claim(onDisk)
+		}
+		if len(s.durableChanges) == 0 {
+			return nil
+		}
+		for id, present := range s.durableChanges {
+			if !present {
+				delete(onDisk, id)
+				continue
+			}
+			if job := s.jobs[id]; job != nil && job.Durable && (!s.knownDurable[id] || onDisk[id] != nil) {
+				onDisk[id] = job
+			}
+		}
+		durable = make([]*Job, 0, len(onDisk))
+		for _, job := range onDisk {
+			durable = append(durable, job)
+		}
+		sort.Slice(durable, func(i, j int) bool { return durable[i].ID < durable[j].ID })
+		if err := atomicfile.WriteJSON(s.storagePath, durable, 0o644); err != nil {
+			return err
+		}
+		for id := range s.knownDurable {
+			if onDisk[id] == nil {
+				delete(s.jobs, id)
+			}
+		}
+		for id := range s.durableChanges {
+			s.knownDurable[id] = true
+		}
+		clear(s.durableChanges)
+		return nil
+	})
 }
 
 func generateID() string {

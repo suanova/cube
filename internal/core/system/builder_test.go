@@ -9,7 +9,7 @@ import (
 	"github.com/genai-io/san/internal/core"
 )
 
-func TestBuildEnvironmentRendersFacts(t *testing.T) {
+func TestBuildEnvironmentOmitsGitBranch(t *testing.T) {
 	repo := t.TempDir()
 	gitDir := filepath.Join(repo, ".git")
 	if err := os.MkdirAll(gitDir, 0o755); err != nil {
@@ -19,56 +19,22 @@ func TestBuildEnvironmentRendersFacts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	body := renderEnvironment(Environment{Cwd: repo})
-	if !strings.Contains(body, "cwd: "+repo) {
-		t.Fatalf("renderEnvironment missing cwd: %q", body)
+	body := renderEnvironment(Environment{Cwd: repo, Shell: "bash"})
+	if !strings.Contains(body, "cwd: "+repo) || !strings.Contains(body, "shell: bash") {
+		t.Fatalf("environment lost execution facts: %q", body)
 	}
-	if !strings.Contains(body, "branch: main") {
-		t.Fatalf("renderEnvironment missing branch: %q", body)
-	}
-}
-
-func TestBuildEnvironmentOmitsBranchOutsideRepo(t *testing.T) {
-	body := renderEnvironment(Environment{Cwd: t.TempDir()})
 	if strings.Contains(body, "branch:") {
-		t.Fatalf("non-repo environment should omit the branch line: %q", body)
+		t.Fatalf("environment should not freeze the current branch: %q", body)
 	}
 }
 
-func TestGitBranch(t *testing.T) {
-	repo := t.TempDir()
-	gitDir := filepath.Join(repo, ".git")
-	if err := os.MkdirAll(gitDir, 0o755); err != nil {
-		t.Fatal(err)
+func TestBuildEnvironmentStaticOmitsVolatileFields(t *testing.T) {
+	body := renderEnvironment(Environment{Shell: "bash"})
+	if !strings.Contains(body, "platform:") || !strings.Contains(body, "shell: bash") {
+		t.Fatalf("static environment lost platform/shell: %q", body)
 	}
-	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("ref: refs/heads/feature/x\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// Branch resolves from a subdirectory by walking up to the repo root.
-	sub := filepath.Join(repo, "a", "b")
-	if err := os.MkdirAll(sub, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if got := gitBranch(sub); got != "feature/x" {
-		t.Errorf("gitBranch = %q, want %q", got, "feature/x")
-	}
-
-	// Linked worktree: .git is a file pointing at the real git dir.
-	wt := t.TempDir()
-	if err := os.WriteFile(filepath.Join(wt, ".git"), []byte("gitdir: "+gitDir+"\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := gitBranch(wt); got != "feature/x" {
-		t.Errorf("worktree gitBranch = %q, want %q", got, "feature/x")
-	}
-
-	// Detached HEAD yields the short hash.
-	if err := os.WriteFile(filepath.Join(gitDir, "HEAD"), []byte("0123456789abcdef0123456789abcdef01234567\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got := gitBranch(repo); got != "0123456 (detached)" {
-		t.Errorf("detached gitBranch = %q, want %q", got, "0123456 (detached)")
+	if strings.Contains(body, "date:") || strings.Contains(body, "cwd:") {
+		t.Fatalf("static environment must omit volatile date/cwd: %q", body)
 	}
 }
 
@@ -89,7 +55,7 @@ func TestBuildPromptCaching(t *testing.T) {
 }
 
 func TestBuildPromptOmitsMemory(t *testing.T) {
-	// Memory (CLAUDE.md / SAN.md) no longer lives in the system prompt — it
+	// Memory (AGENTS.md) no longer lives in the system prompt — it
 	// rides on user messages as a <system-reminder> block via the harness's
 	// reminder service so memory edits don't invalidate the cache prefix.
 	sys := Build(core.ScopeMain,
@@ -161,14 +127,32 @@ func TestBuildPromptEmptyOptionsExcluded(t *testing.T) {
 	if strings.Contains(prompt, "<agents>") {
 		t.Error("empty agents should not produce <agents> tag")
 	}
+	if strings.Contains(prompt, "<docs>") {
+		t.Error("empty docsDir should not produce <docs> tag")
+	}
+}
+
+func TestBuildDocsSectionMainOnly(t *testing.T) {
+	mainPrompt := Build(core.ScopeMain, WithDocsDir("/home/user/.cube/docs")).Prompt()
+	if !strings.Contains(mainPrompt, "<docs>") ||
+		!strings.Contains(mainPrompt, "Cube docs under /home/user/.cube/docs") ||
+		!strings.Contains(mainPrompt, "guides/configuration.md") ||
+		!strings.Contains(mainPrompt, "concepts/persona.md") {
+		t.Fatalf("main prompt missing docs index: %s", mainPrompt)
+	}
+
+	subPrompt := Build(core.ScopeSubagent, WithDocsDir("/home/user/.cube/docs")).Prompt()
+	if strings.Contains(subPrompt, "<docs>") {
+		t.Fatalf("subagent prompt should omit <docs>: %s", subPrompt)
+	}
 }
 
 func TestBuildScopeSubagent_OmitsMainOnlyGuidelines(t *testing.T) {
 	sys := Build(core.ScopeSubagent, WithEnvironment(Environment{Cwd: "/tmp/test"}))
 	prompt := sys.Prompt()
 
-	if strings.Contains(prompt, "<behavior>") {
-		t.Error("subagent scope should not include the behavior part")
+	if !strings.Contains(prompt, cachedSubagent) || strings.Contains(prompt, "<behavior>") {
+		t.Error("subagent should use one prompt without a separate behavior section")
 	}
 }
 
@@ -212,6 +196,28 @@ func TestBuildSubagentIdentityPreservesExplicitSubagentName(t *testing.T) {
 	}
 }
 
+func TestSubagentFinalHandoffGuidance(t *testing.T) {
+	for _, brief := range []SubagentBrief{{}, {AgentName: "reviewer", CustomPrompt: "Review the diff."}} {
+		t.Run(brief.AgentName, func(t *testing.T) {
+			prompt := Build(core.ScopeSubagent, WithSubagentIdentity(brief)).Prompt()
+			for _, want := range []string{
+				"Follow the parent's brief",
+				"Summarize the result",
+				"State what remains unfinished or has not been verified",
+				"Your final response is automatically sent to the parent",
+				"Do not use SendMessage for progress updates or to send the final result separately",
+			} {
+				if !strings.Contains(prompt, want) {
+					t.Errorf("subagent prompt missing %q", want)
+				}
+			}
+		})
+	}
+	if strings.Contains(Build(core.ScopeMain).Prompt(), cachedSubagent) {
+		t.Fatal("subagent handoff guidance leaked into main prompt")
+	}
+}
+
 func TestSystemUseDropRefresh(t *testing.T) {
 	sys := Build(core.ScopeMain, WithEnvironment(Environment{Cwd: "/tmp/test"}))
 	first := sys.Prompt()
@@ -239,10 +245,11 @@ func TestSystemUseDropRefresh(t *testing.T) {
 
 func TestCachedTemplatesNonEmpty(t *testing.T) {
 	for name, body := range map[string]string{
-		"cachedIdentity": cachedIdentity,
-		"cachedBehavior": cachedBehavior,
-		"cachedRules":    cachedRules,
-		"cachedCompact":  cachedCompact,
+		"cachedIdentity":      cachedIdentity,
+		"cachedBehavior":      cachedBehavior,
+		"cachedRules":         cachedRules,
+		"cachedCompact":       cachedCompact,
+		"cachedCompactUpdate": cachedCompactUpdate,
 	} {
 		if body == "" {
 			t.Errorf("%s should be non-empty after init()", name)
@@ -251,7 +258,47 @@ func TestCachedTemplatesNonEmpty(t *testing.T) {
 }
 
 func TestCompactPrompt(t *testing.T) {
-	if CompactPrompt() == "" {
-		t.Error("CompactPrompt() should return non-empty string")
+	prompt := CompactPrompt()
+	for _, want := range []string{
+		"Do NOT continue the conversation",
+		"### Done",
+		"### In Progress",
+		"### Blocked",
+		"## Key Decisions",
+		"Latest user decisions, scoped approvals, accepted known issues",
+		"Mark superseded constraints or blockers",
+		"<current-turn-prefix>",
+		"Reference file paths and symbol names instead of pasting full code blocks",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("compaction prompt missing %q", want)
+		}
+	}
+
+	update := CompactUpdatePrompt()
+	for _, want := range []string{
+		"Do NOT continue the conversation",
+		"<previous-summary>",
+		"<conversation>",
+		"Move completed items from `In Progress` to `Done`",
+		"Consolidate older completed items in `Done` into concise one-liners",
+		"## Key Decisions",
+	} {
+		if !strings.Contains(update, want) {
+			t.Errorf("compaction update prompt missing %q", want)
+		}
+	}
+
+	if got := ResolveCompactPrompt(nil, false); got != prompt {
+		t.Fatalf("ResolveCompactPrompt(nil, false) did not return CompactPrompt")
+	}
+	if got := ResolveCompactPrompt(nil, true); got != update {
+		t.Fatalf("ResolveCompactPrompt(nil, true) did not return CompactUpdatePrompt")
+	}
+	custom := func() core.CompactionPolicy {
+		return core.CompactionPolicy{Prompt: "Custom", Prompts: map[string]string{"Custom": "Custom compact."}}
+	}
+	if got := ResolveCompactPrompt(custom, true); got != "Custom compact." {
+		t.Fatalf("ResolveCompactPrompt(custom, true) = %q, want custom prompt", got)
 	}
 }

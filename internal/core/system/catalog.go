@@ -3,36 +3,34 @@ package system
 import (
 	"embed"
 	"fmt"
-	"os"
-	"path/filepath"
+	"maps"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
-	"time"
 
+	"github.com/genai-io/san/docs"
 	"github.com/genai-io/san/internal/core"
 )
 
-// Embedded prompt templates. One file per system-prompt part, mirroring the
-// four-part structure — a persona overrides a part by dropping in the same-
-// named file under its system/ directory:
+// Embedded prompt templates. A persona can replace identity and behavior
+// and add its own rules alongside the invariant harness rules:
 //
 //	prompts/identity.txt              — who you are (the "identity" part)
 //	prompts/behavior.txt              — how you work (the "behavior" part)
+//	prompts/subagent.txt     — subagent execution and handoff
 //	prompts/rules.txt                 — safety + system reminders (the "rules" part)
 //	prompts/compact.txt               — conversation compactor prompt (standalone)
 //
 // These compose into four parts, top to bottom:
 //
 //	You are a coding agent, …         (identity, raw preamble)
-//	<behavior> … </behavior>          (main agent only)
+//	<behavior> … </behavior>          (scope-specific working style)
 //	<rules> … </rules>
-//	<environment> … </environment>    (volatile footer)
+//	<environment> … </environment>    (execution environment footer)
 //
 // Identity is bare because Anthropic's standard preamble shape starts with
 // "You are X". The other parts live in a named XML envelope so the model can
-// address each as a structured unit, and so a persona can replace a whole
-// part by dropping in one file (system/<part>.md).
+// address each as a structured unit.
 //
 // Per-tool guidance (when to reach for a tool, how to call it) lives in each
 // tool's schema description, not here — the prompt carries only cross-tool
@@ -44,10 +42,12 @@ var promptFS embed.FS
 
 // init-time read of every static template. Keeps Build() allocation-light.
 var (
-	cachedIdentity = loadEmbed("prompts/identity.txt")
-	cachedBehavior = loadEmbed("prompts/behavior.txt")
-	cachedRules    = loadEmbed("prompts/rules.txt")
-	cachedCompact  = loadEmbed("prompts/compact.txt")
+	cachedIdentity      = loadEmbed("prompts/identity.txt")
+	cachedSubagent      = loadEmbed("prompts/subagent.txt")
+	cachedBehavior      = loadEmbed("prompts/behavior.txt")
+	cachedRules         = loadEmbed("prompts/rules.txt")
+	cachedCompact       = loadEmbed("prompts/compact.txt")
+	cachedCompactUpdate = loadEmbed("prompts/compact_update.txt")
 )
 
 // loadEmbed reads a required embedded prompt and trims surrounding whitespace.
@@ -73,7 +73,7 @@ func wrap(name string, attrs map[string]string, body string) string {
 	var b strings.Builder
 	b.WriteByte('<')
 	b.WriteString(name)
-	for _, k := range sortedKeys(attrs) {
+	for _, k := range slices.Sorted(maps.Keys(attrs)) {
 		fmt.Fprintf(&b, " %s=%q", k, attrs[k])
 	}
 	b.WriteString(">\n")
@@ -82,18 +82,6 @@ func wrap(name string, attrs map[string]string, body string) string {
 	b.WriteString(name)
 	b.WriteByte('>')
 	return b.String()
-}
-
-func sortedKeys(m map[string]string) []string {
-	if len(m) == 0 {
-		return nil
-	}
-	ks := make([]string, 0, len(m))
-	for k := range m {
-		ks = append(ks, k)
-	}
-	sort.Strings(ks)
-	return ks
 }
 
 // Part: identity (slot 0)
@@ -119,8 +107,8 @@ func identitySection(override string) core.Section {
 
 // behaviorSection renders how the agent communicates and works — the merge of
 // the communication style (Tone / Updates / Behavior) and the engineering
-// defaults (Restraint / Code conventions / Error handling). Main-agent only;
-// subagents carry their working style in their charter.
+// defaults (Restraint / Code conventions / Error handling) for the main agent.
+// Subagents use a single shared prompt with their charter.
 func behaviorSection(override string) core.Section {
 	override = strings.TrimSpace(override)
 	source := core.Predefined
@@ -141,38 +129,32 @@ func behaviorSection(override string) core.Section {
 
 // Part: rules (slot 2)
 
-// rulesSection renders the safety contract and harness protocols. A non-empty
-// override (a persona's rules part) replaces the built-in default.
+// rulesSection always renders the harness rules, followed by optional persona rules.
 func rulesSection(override string) core.Section {
-	override = strings.TrimSpace(override)
+	body := cachedRules
 	source := core.Predefined
-	if override != "" {
+	if override = strings.TrimSpace(override); override != "" {
+		body += "\n\n## Persona rules\n\n" + override
 		source = core.FromFile
 	}
 	return core.Section{
 		Slot: core.SlotRules, Name: "rules", Source: source,
-		Render: func() string {
-			body := override
-			if body == "" {
-				body = cachedRules
-			}
-			return wrap("rules", nil, body)
-		},
+		Render: func() string { return wrap("rules", nil, body) },
 	}
 }
 
 // Options
 
-// WithPersona overrides any of the identity / behavior / rules parts at build
-// time from a persona. Empty fields keep San's built-in default for that part.
+// WithPersona supplies persona parts at build time. Empty fields use the
+// built-in identity and behavior or omit persona rules. Harness rules remain.
 // Applied wholesale, so pass every part the persona provides.
 func WithPersona(p Persona) Option {
 	return func(cfg *buildConfig) { cfg.persona = p }
 }
 
-// SwapPersona replaces the identity / behavior / rules parts on an already-built
-// main-agent system — e.g. a mid-session persona switch. Empty fields revert
-// that part to the built-in default. Visible on the next sys.Prompt().
+// SwapPersona replaces the persona parts on an already-built main-agent system.
+// Empty fields clear the persona overrides, leaving the built-in defaults and
+// harness rules. Visible on the next sys.Prompt().
 func SwapPersona(sys core.System, p Persona) {
 	const caller = "command:persona"
 	sys.Use(identitySection(p.Identity), caller)
@@ -193,6 +175,7 @@ type SubagentBrief struct {
 	Description     string   // one-line role description
 	Mode            string   // "explore" / "default" / "acceptEdits" / "bypass"
 	ToolConstraints []string // e.g. "Bash limited to git diff*"
+	ToolGuidance    string   // how to use the effective tool set
 	CustomPrompt    string   // AGENT.md body
 }
 
@@ -220,14 +203,17 @@ func renderSubagentIdentity(b SubagentBrief) string {
 	if b.Description != "" {
 		fmt.Fprintf(&sb, "Role: %s\n", b.Description)
 	}
-	if b.Mode != "" || len(b.ToolConstraints) > 0 {
-		sb.WriteByte('\n')
-	}
+	sb.WriteByte('\n')
+	sb.WriteString(cachedSubagent)
+	sb.WriteByte('\n')
 	if b.Mode != "" {
 		fmt.Fprintf(&sb, "Operational scope: %s.\n", modeDescription(b.Mode))
 	}
 	if len(b.ToolConstraints) > 0 {
 		fmt.Fprintf(&sb, "Tool constraints: %s.\n", strings.Join(b.ToolConstraints, "; "))
+	}
+	if b.ToolGuidance != "" {
+		fmt.Fprintf(&sb, "Tool choice: %s\n", b.ToolGuidance)
 	}
 	if body := strings.TrimSpace(b.CustomPrompt); body != "" {
 		sb.WriteString("\n")
@@ -254,17 +240,50 @@ func modeDescription(mode string) string {
 	}
 }
 
-// Part: environment (slot 3, volatile)
-
-// Environment is the small, frequently-changing footer: cwd, git branch,
-// platform, today's date. Placed last so the cache prefix above it survives
-// daily date rollovers and cwd switches.
-type Environment struct {
-	Cwd string
+// WithDocsDir advertises the local directory containing Cube's materialized
+// user-facing documentation so main sessions can read guides on demand.
+func WithDocsDir(dir string) Option {
+	return func(cfg *buildConfig) {
+		cfg.docsDir = dir
+	}
 }
 
-// WithEnvironment registers the environment section. Callers should refresh
-// it via sys.Refresh("environment") when cwd changes mid-session.
+func docsSection(dir string) core.Section {
+	return core.Section{
+		Slot: core.SlotRules, Name: "docs", Source: core.Predefined,
+		Render: func() string { return renderDocs(dir) },
+	}
+}
+
+func renderDocs(dir string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Cube docs under %s (Read on demand only when asked about Cube itself):", dir)
+	for _, g := range docs.Index() {
+		fmt.Fprintf(&b, "\n- %s: %s", g.Label, strings.Join(g.Paths, ", "))
+	}
+	return wrap("docs", nil, b.String())
+}
+
+// Part: environment (slot 3)
+
+// Environment describes the execution environment rendered in SlotEnvironment.
+// Main sessions supply only static fields (Shell; platform is always rendered)
+// and send volatile fields (date, cwd) via reminder.ProviderEnvironment so
+// directory changes and midnight rollovers never invalidate the cached system
+// prompt. Short-lived subagents may include Cwd and Date directly.
+type Environment struct {
+	Cwd string
+	// Date is the calendar date (YYYY-MM-DD) when included in the system
+	// prompt. Leave empty for main sessions so midnight rollovers do not
+	// invalidate the cached system prompt.
+	Date string
+	// Shell names what shell commands run under, e.g. "bash" or
+	// "Windows PowerShell 5.1"; empty when there is none.
+	Shell string
+}
+
+// WithEnvironment registers the initial environment section. Replace it with
+// EnvironmentSection when a subagent's cwd changes.
 func WithEnvironment(env Environment) Option {
 	return func(cfg *buildConfig) {
 		e := env
@@ -272,7 +291,8 @@ func WithEnvironment(env Environment) Option {
 	}
 }
 
-func environmentSection(env Environment) core.Section {
+// EnvironmentSection builds the SlotEnvironment section from env.
+func EnvironmentSection(env Environment) core.Section {
 	return core.Section{
 		Slot: core.SlotEnvironment, Name: "environment", Source: core.Dynamic,
 		Render: func() string { return renderEnvironment(env) },
@@ -280,53 +300,16 @@ func environmentSection(env Environment) core.Section {
 }
 
 func renderEnvironment(env Environment) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "date: %s\ncwd: %s", time.Now().Format("2006-01-02"), env.Cwd)
-	if branch := gitBranch(env.Cwd); branch != "" {
-		fmt.Fprintf(&b, "\nbranch: %s", branch)
+	var lines []string
+	if env.Date != "" {
+		lines = append(lines, "date: "+env.Date)
 	}
-	fmt.Fprintf(&b, "\nplatform: %s/%s", runtime.GOOS, runtime.GOARCH)
-	return wrap("environment", nil, b.String())
-}
-
-// gitBranch resolves the current branch name by reading .git/HEAD directly —
-// no subprocess. It walks up from cwd to find the repo root and follows the
-// "gitdir:" indirection a linked worktree's .git file carries. Returns "" when
-// nothing readable is found; a detached HEAD yields the short commit hash.
-func gitBranch(cwd string) string {
-	dir := cwd
-	for {
-		gitPath := filepath.Join(dir, ".git")
-		if info, err := os.Stat(gitPath); err == nil {
-			return branchFromGitPath(gitPath, info.IsDir())
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			return ""
-		}
-		dir = parent
+	if env.Cwd != "" {
+		lines = append(lines, "cwd: "+env.Cwd)
 	}
-}
-
-func branchFromGitPath(gitPath string, isDir bool) string {
-	gitDir := gitPath
-	if !isDir {
-		data, err := os.ReadFile(gitPath)
-		if err != nil {
-			return ""
-		}
-		gitDir = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(string(data)), "gitdir:"))
+	lines = append(lines, fmt.Sprintf("platform: %s/%s", runtime.GOOS, runtime.GOARCH))
+	if env.Shell != "" {
+		lines = append(lines, "shell: "+env.Shell)
 	}
-	head, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
-	if err != nil {
-		return ""
-	}
-	ref := strings.TrimSpace(string(head))
-	if branch, ok := strings.CutPrefix(ref, "ref: refs/heads/"); ok {
-		return branch
-	}
-	if len(ref) >= 7 {
-		return ref[:7] + " (detached)"
-	}
-	return ""
+	return wrap("environment", nil, strings.Join(lines, "\n"))
 }

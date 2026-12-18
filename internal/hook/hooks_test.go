@@ -76,7 +76,7 @@ func Test_getMatchValue(t *testing.T) {
 		{TaskCreated, HookInput{TaskSubject: "Explore"}, "Explore"},
 		{TaskCompleted, HookInput{TaskSubject: "Plan"}, "Plan"},
 		{ConfigChange, HookInput{Source: "user_settings"}, "user_settings"},
-		{InstructionsLoaded, HookInput{FilePath: "/tmp/SAN.md"}, "/tmp/SAN.md"},
+		{InstructionsLoaded, HookInput{FilePath: "/tmp/AGENTS.md"}, "/tmp/AGENTS.md"},
 		{CwdChanged, HookInput{NewCwd: "/tmp/worktree"}, "/tmp/worktree"},
 		{FileChanged, HookInput{FilePath: "/tmp/file.txt"}, "/tmp/file.txt"},
 		{PreCompact, HookInput{Trigger: "auto"}, "auto"},
@@ -94,31 +94,6 @@ func Test_getMatchValue(t *testing.T) {
 				t.Errorf("getMatchValue(%v, %+v) = %q, want %q", tt.event, tt.input, got, tt.want)
 			}
 		})
-	}
-}
-
-func Test_eventSupportsMatcher(t *testing.T) {
-	supported := []EventType{
-		PreToolUse, PostToolUse, PostToolUseFailure, PermissionRequest,
-		PermissionDenied, Setup, SessionStart, SessionEnd, Notification,
-		SubagentStart, SubagentStop, TaskCreated, TaskCompleted, ConfigChange, InstructionsLoaded, CwdChanged, FileChanged, PreCompact, PostCompact,
-		WorktreeCreate, WorktreeRemove,
-	}
-
-	notSupported := []EventType{
-		UserPromptSubmit, Stop, StopFailure,
-	}
-
-	for _, event := range supported {
-		if !eventSupportsMatcher(event) {
-			t.Errorf("eventSupportsMatcher(%v) = false, want true", event)
-		}
-	}
-
-	for _, event := range notSupported {
-		if eventSupportsMatcher(event) {
-			t.Errorf("eventSupportsMatcher(%v) = true, want false", event)
-		}
 	}
 }
 
@@ -178,8 +153,8 @@ func TestMatchesIfConditionMatchesBashSubcommands(t *testing.T) {
 
 func TestEngineRuntimeAndSessionHooks(t *testing.T) {
 	engine := NewEngine(setting.NewData(), "test-session", "/tmp", "")
-	engine.store.AddRuntimeHook(PreToolUse, "Bash", setting.HookCmd{Type: "command", Command: "echo runtime"})
-	engine.store.AddSessionHook(Stop, "", setting.HookCmd{Type: "command", Command: "echo session"})
+	engine.store.runtimeHooks[PreToolUse] = []setting.Hook{{Matcher: "Bash", Hooks: []setting.HookCmd{{Type: "command", Command: "echo runtime"}}}}
+	engine.store.sessionHooks[Stop] = []setting.Hook{{Hooks: []setting.HookCmd{{Type: "command", Command: "echo session"}}}}
 	engine.AddRuntimeFunctionHook(StopFailure, "", FunctionHook{
 		Callback: func(_ context.Context, _ HookInput) (HookOutput, error) {
 			msg := "runtime function"
@@ -241,28 +216,6 @@ func TestEngineSessionFunctionHook(t *testing.T) {
 	outcome = engine.Execute(context.Background(), PreToolUse, HookInput{ToolName: "Write"})
 	if outcome.AdditionalContext != "" {
 		t.Fatalf("expected matcher-missed function hook to skip, got %q", outcome.AdditionalContext)
-	}
-}
-
-func TestEngineRemoveSessionFunctionHook(t *testing.T) {
-	engine := NewEngine(setting.NewData(), "test-session", "/tmp", "")
-	id := engine.AddSessionFunctionHook(Stop, "", FunctionHook{
-		ID: "fn-stop",
-		Callback: func(_ context.Context, _ HookInput) (HookOutput, error) {
-			msg := "should not run"
-			return HookOutput{SystemMessage: msg}, nil
-		},
-	})
-	if id != "fn-stop" {
-		t.Fatalf("expected stable hook ID, got %q", id)
-	}
-	if !engine.store.RemoveSessionFunctionHook(Stop, id) {
-		t.Fatal("expected function hook removal to succeed")
-	}
-
-	outcome := engine.Execute(context.Background(), Stop, HookInput{})
-	if outcome.AdditionalContext != "" {
-		t.Fatalf("expected removed function hook to stop running, got %q", outcome.AdditionalContext)
 	}
 }
 
@@ -371,6 +324,47 @@ exit 2
 	}
 }
 
+func TestReviewSkillMatcherBlocks(t *testing.T) {
+	for _, matcher := range []string{"ReviewSkill", "^ReviewSkil[l]$", "Skill|ReviewSkill", "*"} {
+		t.Run(matcher, func(t *testing.T) {
+			dir := t.TempDir()
+			script := filepath.Join(dir, "block.sh")
+			if err := os.WriteFile(script, []byte(`#!/bin/sh
+cat >> payload.json
+printf '\n' >> payload.json
+echo "Review blocked by policy" >&2
+exit 2
+`), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			settings := setting.NewData()
+			settings.Hooks["PreToolUse"] = []setting.Hook{
+				{Matcher: matcher, Hooks: []setting.HookCmd{{Type: "command", Command: "./block.sh"}}},
+			}
+			engine := NewEngine(settings, "test-session", dir, "")
+			inputForMatch := HookInput{ToolName: "ReviewSkill"}
+			if got := len(engine.getMatchingHooks(PreToolUse, &inputForMatch)); got != 1 {
+				t.Fatalf("selected %d hooks, want 1", got)
+			}
+			outcome := engine.Execute(t.Context(), PreToolUse, HookInput{ToolName: "ReviewSkill"})
+			if !outcome.ShouldBlock || outcome.ShouldContinue || outcome.BlockReason != "Review blocked by policy" {
+				t.Fatalf("expected blocking hook, got %+v", outcome)
+			}
+			payload, err := os.ReadFile(filepath.Join(dir, "payload.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var input HookInput
+			if err := json.Unmarshal(payload, &input); err != nil {
+				t.Fatalf("expected exactly one hook payload: %v (%q)", err, payload)
+			}
+			if input.ToolName != "ReviewSkill" {
+				t.Fatalf("hook tool name = %q, want ReviewSkill", input.ToolName)
+			}
+		})
+	}
+}
+
 func TestEngineJSONBlockingOutput(t *testing.T) {
 	// Create a script that outputs JSON with continue=false
 	tmpDir := t.TempDir()
@@ -441,7 +435,7 @@ func TestEngineEnvironmentVariables(t *testing.T) {
 	tmpDir := t.TempDir()
 	scriptPath := filepath.Join(tmpDir, "env.sh")
 	err := os.WriteFile(scriptPath, []byte(`#!/bin/bash
-echo "{\"systemMessage\":\"SAN=$SAN_PROJECT_DIR CLAUDE=$CLAUDE_PROJECT_DIR\"}"
+echo "{\"systemMessage\":\"SAN=${SAN_PROJECT_DIR//\\/\\\\} CLAUDE=${CLAUDE_PROJECT_DIR//\\/\\\\}\"}"
 `), 0o755)
 	if err != nil {
 		t.Fatal(err)
@@ -515,7 +509,7 @@ func TestHooks_Once_ExecutesExactlyOnce(t *testing.T) {
 	// Script increments a counter file each time it runs
 	scriptPath := filepath.Join(tmpDir, "counter.sh")
 	err := os.WriteFile(scriptPath, []byte(`#!/bin/bash
-echo -n "x" >> `+counterFile+`
+echo -n "x" >> `+filepath.ToSlash(counterFile)+`
 `), 0o755)
 	if err != nil {
 		t.Fatal(err)
@@ -549,7 +543,7 @@ func TestHooks_InputContains_SessionContext(t *testing.T) {
 	// Script captures stdin (the hook input JSON) to a file
 	scriptPath := filepath.Join(tmpDir, "capture.sh")
 	err := os.WriteFile(scriptPath, []byte(`#!/bin/bash
-cat > `+captureFile+`
+cat > `+filepath.ToSlash(captureFile)+`
 `), 0o755)
 	if err != nil {
 		t.Fatal(err)
@@ -587,6 +581,21 @@ cat > `+captureFile+`
 	if !ok || cwd != tmpDir {
 		t.Errorf("expected cwd=%q in hook input, got %v", tmpDir, parsed["cwd"])
 	}
+
+	// A resumed or forked session re-points both identity fields.
+	engine.SetSession("resumed-session", "/tmp/resumed.jsonl")
+	engine.Execute(context.Background(), PreToolUse, HookInput{ToolName: "Bash"})
+	data, err = os.ReadFile(captureFile)
+	if err != nil {
+		t.Fatalf("capture file not rewritten: %v", err)
+	}
+	parsed = nil
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		t.Fatalf("captured input is not valid JSON: %v\nContent: %s", err, data)
+	}
+	if parsed["session_id"] != "resumed-session" || parsed["transcript_path"] != "/tmp/resumed.jsonl" {
+		t.Errorf("after SetSession: session_id=%v transcript_path=%v", parsed["session_id"], parsed["transcript_path"])
+	}
 }
 
 func TestHooks_PermissionModeIncludedOnlyForRelevantEvents(t *testing.T) {
@@ -594,7 +603,7 @@ func TestHooks_PermissionModeIncludedOnlyForRelevantEvents(t *testing.T) {
 	captureFile := filepath.Join(tmpDir, "input.json")
 	scriptPath := filepath.Join(tmpDir, "capture.sh")
 	err := os.WriteFile(scriptPath, []byte(`#!/bin/bash
-cat > `+captureFile+`
+cat > `+filepath.ToSlash(captureFile)+`
 `), 0o755)
 	if err != nil {
 		t.Fatal(err)
@@ -1140,26 +1149,12 @@ echo '{"hookSpecificOutput":{"hookEventName":"PermissionRequest","decision":{"be
 	}
 }
 
-// === Reverse Control #6: Bidirectional Prompt Protocol ===
-
-func TestHooks_BidirectionalPrompt_SingleRound(t *testing.T) {
+func TestHooks_CommandClosesStdin(t *testing.T) {
 	tmpDir := t.TempDir()
-	// Script sends a PromptRequest, reads the response, then outputs final JSON
-	scriptPath := filepath.Join(tmpDir, "prompt.sh")
+	scriptPath := filepath.Join(tmpDir, "noninteractive.sh")
 	err := os.WriteFile(scriptPath, []byte(`#!/bin/bash
-# Read initial input from stdin
-read -r INPUT
-# Send a prompt request
-echo '{"prompt":"confirm","message":"Proceed?","options":[{"key":"yes","label":"Yes"},{"key":"no","label":"No"}]}'
-# Read prompt response
-read -r RESPONSE
-# Parse the selected value and use it in final output
-SELECTED=$(echo "$RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin).get('selected',''))" 2>/dev/null)
-if [ "$SELECTED" = "yes" ]; then
-  echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'
-else
-  echo '{"continue":false,"reason":"user declined"}'
-fi
+cat >/dev/null
+echo '{"systemMessage":"stdin closed"}'
 `), 0o755)
 	if err != nil {
 		t.Fatal(err)
@@ -1167,212 +1162,16 @@ fi
 
 	settings := setting.NewData()
 	settings.Hooks["PreToolUse"] = []setting.Hook{
-		{Hooks: []setting.HookCmd{{Type: "command", Command: scriptPath}}},
+		{Hooks: []setting.HookCmd{{Type: "command", Command: scriptPath, Timeout: 2}}},
 	}
-
 	engine := NewEngine(settings, "test-session", tmpDir, "")
 
-	// Set up a prompt callback that auto-approves
-	engine.SetPromptCallback(func(req PromptRequest) (PromptResponse, bool) {
-		if req.Prompt != "confirm" {
-			t.Errorf("unexpected prompt ID: %q", req.Prompt)
-		}
-		if req.Message != "Proceed?" {
-			t.Errorf("unexpected message: %q", req.Message)
-		}
-		if len(req.Options) != 2 {
-			t.Errorf("expected 2 options, got %d", len(req.Options))
-		}
-		return PromptResponse{
-			PromptResponse: "confirm",
-			Selected:       "yes",
-		}, false
-	})
-
-	outcome := engine.Execute(context.Background(), PreToolUse, HookInput{ToolName: "Bash"})
-
-	if !outcome.PermissionAllow {
-		t.Error("expected PermissionAllow=true after user approved prompt")
+	outcome := engine.Execute(context.Background(), PreToolUse, HookInput{ToolName: "Read"})
+	if outcome.Error != nil {
+		t.Fatalf("Execute: %v", outcome.Error)
 	}
-	if outcome.ShouldBlock {
-		t.Error("should not block after approval")
-	}
-}
-
-func TestHooks_BidirectionalPrompt_UserDeclines(t *testing.T) {
-	tmpDir := t.TempDir()
-	scriptPath := filepath.Join(tmpDir, "prompt_deny.sh")
-	err := os.WriteFile(scriptPath, []byte(`#!/bin/bash
-read -r INPUT
-echo '{"prompt":"confirm","message":"Allow this?","options":[{"key":"yes","label":"Yes"},{"key":"no","label":"No"}]}'
-read -r RESPONSE
-SELECTED=$(echo "$RESPONSE" | python3 -c "import sys,json; print(json.load(sys.stdin).get('selected',''))" 2>/dev/null)
-if [ "$SELECTED" = "yes" ]; then
-  echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'
-else
-  echo '{"continue":false,"reason":"user declined"}'
-fi
-`), 0o755)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	settings := setting.NewData()
-	settings.Hooks["PreToolUse"] = []setting.Hook{
-		{Hooks: []setting.HookCmd{{Type: "command", Command: scriptPath}}},
-	}
-
-	engine := NewEngine(settings, "test-session", tmpDir, "")
-	engine.SetPromptCallback(func(req PromptRequest) (PromptResponse, bool) {
-		return PromptResponse{PromptResponse: "confirm", Selected: "no"}, false
-	})
-
-	outcome := engine.Execute(context.Background(), PreToolUse, HookInput{ToolName: "Bash"})
-
-	if !outcome.ShouldBlock {
-		t.Error("expected ShouldBlock=true after user declined")
-	}
-	if outcome.BlockReason != "user declined" {
-		t.Errorf("expected reason 'user declined', got %q", outcome.BlockReason)
-	}
-}
-
-func TestHooks_BidirectionalPrompt_Cancelled(t *testing.T) {
-	tmpDir := t.TempDir()
-	scriptPath := filepath.Join(tmpDir, "prompt_cancel.sh")
-	err := os.WriteFile(scriptPath, []byte(`#!/bin/bash
-read -r INPUT
-echo '{"prompt":"confirm","message":"Continue?"}'
-# If stdin closes (cancelled), script exits naturally
-read -r RESPONSE || exit 0
-echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'
-`), 0o755)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	settings := setting.NewData()
-	settings.Hooks["PreToolUse"] = []setting.Hook{
-		{Hooks: []setting.HookCmd{{Type: "command", Command: scriptPath}}},
-	}
-
-	engine := NewEngine(settings, "test-session", tmpDir, "")
-	engine.SetPromptCallback(func(req PromptRequest) (PromptResponse, bool) {
-		// User cancels the prompt
-		return PromptResponse{}, true
-	})
-
-	outcome := engine.Execute(context.Background(), PreToolUse, HookInput{ToolName: "Bash"})
-
-	// Cancelled prompt should continue (no block, no allow — just pass through)
-	if outcome.ShouldBlock {
-		t.Error("cancelled prompt should not block")
-	}
-	if outcome.PermissionAllow {
-		t.Error("cancelled prompt should not allow")
-	}
-}
-
-func TestHooks_BidirectionalPrompt_MultiRound(t *testing.T) {
-	tmpDir := t.TempDir()
-	scriptPath := filepath.Join(tmpDir, "multi_prompt.sh")
-	err := os.WriteFile(scriptPath, []byte(`#!/bin/bash
-read -r INPUT
-# Round 1: ask for environment
-echo '{"prompt":"env","message":"Which environment?"}'
-read -r RESP1
-ENV=$(echo "$RESP1" | python3 -c "import sys,json; print(json.load(sys.stdin).get('selected',''))" 2>/dev/null)
-# Round 2: confirm
-echo '{"prompt":"confirm","message":"Deploy to '"$ENV"'?"}'
-read -r RESP2
-CONFIRM=$(echo "$RESP2" | python3 -c "import sys,json; print(json.load(sys.stdin).get('selected',''))" 2>/dev/null)
-if [ "$CONFIRM" = "yes" ]; then
-  echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'
-else
-  echo '{"continue":false,"reason":"deployment cancelled"}'
-fi
-`), 0o755)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	settings := setting.NewData()
-	settings.Hooks["PreToolUse"] = []setting.Hook{
-		{Hooks: []setting.HookCmd{{Type: "command", Command: scriptPath}}},
-	}
-
-	engine := NewEngine(settings, "test-session", tmpDir, "")
-
-	callCount := 0
-	engine.SetPromptCallback(func(req PromptRequest) (PromptResponse, bool) {
-		callCount++
-		switch req.Prompt {
-		case "env":
-			return PromptResponse{PromptResponse: "env", Selected: "staging"}, false
-		case "confirm":
-			return PromptResponse{PromptResponse: "confirm", Selected: "yes"}, false
-		default:
-			t.Errorf("unexpected prompt: %q", req.Prompt)
-			return PromptResponse{}, true
-		}
-	})
-
-	outcome := engine.Execute(context.Background(), PreToolUse, HookInput{ToolName: "Bash"})
-
-	if callCount != 2 {
-		t.Errorf("expected 2 prompt rounds, got %d", callCount)
-	}
-	if !outcome.PermissionAllow {
-		t.Error("expected PermissionAllow=true after multi-round approval")
-	}
-}
-
-func TestHooks_BidirectionalPrompt_AsyncDetach(t *testing.T) {
-	tmpDir := t.TempDir()
-	markerFile := filepath.Join(tmpDir, "async_marker.txt")
-	scriptPath := filepath.Join(tmpDir, "async_detach.sh")
-	err := os.WriteFile(scriptPath, []byte(`#!/bin/bash
-read -r INPUT
-# First line signals async
-echo '{"async":true}'
-# Background work (simulated)
-echo "async_done" > `+markerFile+`
-`), 0o755)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	settings := setting.NewData()
-	settings.Hooks["PreToolUse"] = []setting.Hook{
-		{Hooks: []setting.HookCmd{{Type: "command", Command: scriptPath}}},
-	}
-
-	engine := NewEngine(settings, "test-session", tmpDir, "")
-	engine.SetPromptCallback(func(req PromptRequest) (PromptResponse, bool) {
-		t.Error("prompt callback should NOT be called for async-detached hooks")
-		return PromptResponse{}, true
-	})
-
-	outcome := engine.Execute(context.Background(), PreToolUse, HookInput{ToolName: "Bash"})
-
-	// Async detach: should continue without blocking or allowing
-	if outcome.ShouldBlock {
-		t.Error("async detach should not block")
-	}
-	if outcome.PermissionAllow {
-		t.Error("async detach should not set PermissionAllow")
-	}
-
-	// Poll for the marker file with a generous timeout for CI
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(markerFile); err == nil {
-			break
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
-	if _, err := os.Stat(markerFile); os.IsNotExist(err) {
-		t.Error("expected async hook to have run in background")
+	if outcome.AdditionalContext != "stdin closed" {
+		t.Fatalf("AdditionalContext = %q, want stdin closed", outcome.AdditionalContext)
 	}
 }
 
@@ -1483,7 +1282,7 @@ func TestHooks_SessionStartOmitsPermissionMode(t *testing.T) {
 	captureFile := filepath.Join(tmpDir, "input.json")
 	scriptPath := filepath.Join(tmpDir, "capture.sh")
 	err := os.WriteFile(scriptPath, []byte(`#!/bin/bash
-cat > `+captureFile+`
+cat > `+filepath.ToSlash(captureFile)+`
 `), 0o755)
 	if err != nil {
 		t.Fatal(err)

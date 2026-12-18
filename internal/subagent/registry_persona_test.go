@@ -25,7 +25,7 @@ func TestLoadPersona_AllowListRestrictsVisibility(t *testing.T) {
 	if r.IsEnabled("implementer") {
 		t.Error("agents off the allow-list should be hidden")
 	}
-	section := r.GetAgentsSection()
+	section := r.AgentCatalog()
 	if !strings.Contains(section, "reviewer") {
 		t.Error("agents directory should list the allowed agent")
 	}
@@ -42,7 +42,7 @@ func TestLoadPersona_AllowListRestrictsVisibility(t *testing.T) {
 	old := Default()
 	SetDefaultRegistry(r)
 	t.Cleanup(func() { SetDefaultRegistry(old) })
-	if config, ok := resolveAgentConfig(""); !ok || config.Name != "" {
+	if config, ok := resolveAgentConfigFrom(Default(), ""); !ok || config.Name != "" {
 		t.Fatalf("unnamed config = %#v, %v", config, ok)
 	}
 

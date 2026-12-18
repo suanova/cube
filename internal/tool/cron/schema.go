@@ -12,7 +12,7 @@ Actions:
 - create: schedule a prompt (requires cron + prompt). Recurring jobs (default) auto-expire after 7 days; one-shot jobs (recurring=false) fire once then auto-delete. Returns a job ID.
 - delete: cancel a job by id.
 - list: show all jobs with status, next fire time, and prompt.`,
-		Parameters: map[string]any{
+		Definition: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"action": map[string]any{
@@ -34,7 +34,7 @@ Actions:
 				},
 				"durable": map[string]any{
 					"type":        "boolean",
-					"description": "For create: if true, job persists across sessions for this project (saved to .san/scheduled_tasks.json). Default: false (session-only).",
+					"description": "For create: if true, job persists across sessions for this project (saved to .cube/scheduled_tasks.json). Default: false (session-only).",
 				},
 				"id": map[string]any{
 					"type":        "string",

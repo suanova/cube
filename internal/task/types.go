@@ -56,7 +56,7 @@ type BackgroundTask interface {
 
 	// Stop asks the task to exit on its own and returns without waiting for
 	// it to. Escalation is the caller's job, not the implementer's:
-	// Manager.Kill waits gracefulStopTimeout and then calls Kill, so a Stop
+	// RunSet.Kill waits gracefulStopTimeout and then calls Kill, so a Stop
 	// must not enforce a deadline of its own.
 	//
 	// An implementation must not let its own hard-kill path pre-empt the
@@ -76,9 +76,48 @@ type BackgroundTask interface {
 	GetOutput() string
 }
 
+// FailureKind records observed runtime evidence, not a guess based on error prose.
+type FailureKind string
+
+const (
+	FailureUnknown FailureKind = "unknown"
+	FailureTimeout FailureKind = "timeout"
+	FailureExit    FailureKind = "exit"
+	FailureSignal  FailureKind = "signal"
+	FailureAgent   FailureKind = "agent_error"
+)
+
+type FailureInfo struct {
+	Kind    FailureKind   `json:"kind,omitempty"`
+	Signal  string        `json:"signal,omitempty"`
+	Timeout time.Duration `json:"timeout,omitempty"`
+}
+
+// Lifetime distinguishes finite jobs from explicitly session-owned services.
+type Lifetime string
+
+const (
+	LifetimeJob     Lifetime = "job"
+	LifetimeService Lifetime = "service"
+)
+
 // TaskInfo is a snapshot of task information
 // It contains both common fields and type-specific fields
+type AttemptInfo struct {
+	Attempt            int
+	Status             TaskStatus
+	StartTime, EndTime time.Time
+	Error, Output      string
+}
+
 type TaskInfo struct {
+	ParentTaskID    string
+	Scheduler       bool // A Flow-style scheduler task; its children carry ParentTaskID.
+	Attempt         int
+	Attempts        []AttemptInfo
+	ParentSessionID string
+	OwnerAgentID    string // Empty identifies the main agent.
+
 	// Common fields
 	ID          string
 	Type        TaskType
@@ -88,7 +127,12 @@ type TaskInfo struct {
 	EndTime     time.Time
 	Output      string
 	OutputFile  string
+	OutputError string   // First output-log failure, separate from execution outcome.
+	Activity    []string // Detached, bounded recent meaningful agent activity, oldest first.
+	Progress    string   // Latest meaningful activity, separate from final model-facing output.
 	Error       string
+	Failure     FailureInfo
+	Lifetime    Lifetime
 
 	// Bash-specific fields
 	Command  string
@@ -96,8 +140,20 @@ type TaskInfo struct {
 	ExitCode int
 
 	// Agent-specific fields
-	AgentName      string
-	AgentSessionID string
-	StepCount      int
-	TokenUsage     int
+	Result           string // Full final answer from SetResult; empty until set or after a new attempt.
+	ResultDisplayed  bool   // Already visible as a native main response; keep the completion receipt only.
+	AgentName        string
+	PermissionMode   string // Effective launch-time mode for ordinary subagent tasks.
+	SourceMessageSeq uint64
+	AgentSessionID   string
+	StepCount        int
+	TokenUsage       int
+	LiveView         string // Current display for a running structured task, if any.
 }
+
+// ScheduledChild reports a task launched by a scheduler task such as a Flow run.
+func (info TaskInfo) ScheduledChild() bool { return info.ParentTaskID != "" }
+
+// SchedulerManaged reports a scheduler task or one of its children. Their
+// lifecycle is shown to the user, not delivered to the main model.
+func (info TaskInfo) SchedulerManaged() bool { return info.Scheduler || info.ScheduledChild() }

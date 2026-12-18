@@ -4,31 +4,31 @@ package plugin
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync/atomic"
 
 	"github.com/genai-io/san/internal/setting"
 )
 
-// GetPluginSkillPaths returns all skill directory paths from enabled plugins.
-func GetPluginSkillPaths() []PluginPath {
-	return collectPluginPaths(func(p *Plugin) []string { return p.Components.Skills })
+// SkillPaths returns this registry's enabled skill directories.
+func (r *Registry) SkillPaths() []PluginPath {
+	return r.collectPaths(func(p *Plugin) []string { return p.Components.Skills })
 }
 
-// GetPluginAgentPaths returns all agent file paths from enabled plugins.
-func GetPluginAgentPaths() []PluginPath {
-	return collectPluginPaths(func(p *Plugin) []string { return p.Components.Agents })
+// AgentPaths returns this registry's enabled agent definitions.
+func (r *Registry) AgentPaths() []PluginPath {
+	return r.collectPaths(func(p *Plugin) []string { return p.Components.Agents })
 }
 
-// GetPluginCommandPaths returns all command file paths from enabled plugins.
-func GetPluginCommandPaths() []PluginPath {
-	return collectPluginPaths(func(p *Plugin) []string { return p.Components.Commands })
+// CommandPaths returns this registry's enabled command definitions.
+func (r *Registry) CommandPaths() []PluginPath {
+	return r.collectPaths(func(p *Plugin) []string { return p.Components.Commands })
 }
 
-// collectPluginPaths collects paths from enabled plugins using a getter function.
-func collectPluginPaths(getPaths func(*Plugin) []string) []PluginPath {
+func (r *Registry) collectPaths(getPaths func(*Plugin) []string) []PluginPath {
 	var paths []PluginPath
-	for _, p := range defaultRegistry.GetEnabled() {
+	for _, p := range r.ListEnabled() {
 		for _, path := range getPaths(p) {
 			paths = append(paths, PluginPath{
 				Path:      path,
@@ -47,21 +47,21 @@ type PluginPath struct {
 	Scope     Scope
 }
 
-// GetPluginHooks returns all hooks from enabled plugins in setting.Hook format.
-// This can be merged with the application's settings.Hooks.
-func GetPluginHooks() map[string][]setting.Hook {
+// Hooks returns this registry's enabled hook contributions.
+func (r *Registry) Hooks() map[string][]setting.Hook {
 	result := make(map[string][]setting.Hook)
 
-	for _, p := range defaultRegistry.GetEnabled() {
+	for _, p := range r.ListEnabled() {
 		if p.Components.Hooks == nil {
 			continue
 		}
 		for event, matchers := range p.Components.Hooks.Hooks {
 			for _, matcher := range matchers {
-				hook := setting.Hook{
-					Matcher: matcher.Matcher,
-					Hooks:   matcher.Hooks,
+				commands := slices.Clone(matcher.Hooks)
+				for i := range commands {
+					commands[i].PluginRoot = p.Path
 				}
+				hook := setting.Hook{Matcher: matcher.Matcher, Hooks: commands}
 				result[event] = append(result[event], hook)
 			}
 		}
@@ -73,11 +73,16 @@ func GetPluginHooks() map[string][]setting.Hook {
 // MergePluginHooksIntoSettings merges plugin hooks into application settings.
 // Plugin hooks are appended after the existing hooks for each event.
 func MergePluginHooksIntoSettings(settings *setting.Data) {
+	defaultRegistry.MergeHooksIntoSettings(settings)
+}
+
+// MergeHooksIntoSettings appends this registry's hooks after existing hooks.
+func (r *Registry) MergeHooksIntoSettings(settings *setting.Data) {
 	if settings.Hooks == nil {
 		settings.Hooks = make(map[string][]setting.Hook)
 	}
 
-	pluginHooks := GetPluginHooks()
+	pluginHooks := r.Hooks()
 	for event, hooks := range pluginHooks {
 		settings.Hooks[event] = append(settings.Hooks[event], hooks...)
 	}
@@ -90,10 +95,10 @@ type PluginMCPServer struct {
 	Scope  Scope           // Plugin scope
 }
 
-// GetPluginMCPServers returns all MCP servers from enabled plugins.
-func GetPluginMCPServers() []PluginMCPServer {
+// MCPServers returns this registry's enabled MCP contributions.
+func (r *Registry) MCPServers() []PluginMCPServer {
 	var servers []PluginMCPServer
-	for _, p := range defaultRegistry.GetEnabled() {
+	for _, p := range r.ListEnabled() {
 		for name, cfg := range p.Components.MCP {
 			servers = append(servers, PluginMCPServer{
 				Name:   mcpServerNameSafe(p.Name() + ":" + name),
@@ -129,24 +134,12 @@ func mcpServerNameSafe(name string) string {
 	return b.String()
 }
 
-// GetPluginNamespace extracts the namespace from a plugin path or source.
-func GetPluginNamespace(source string) string {
-	name, _ := ParsePluginRef(source)
-	return name
-}
-
 // rootKey is the context-key type used to attach an active plugin root.
 type rootKey struct{}
 
-// WithRoot returns a context that carries `path` as the active plugin
-// root. Subprocess spawn paths that read PluginEnv(ctx) will then emit
-// PLUGIN_ROOT=<path> for hook scripts and tool subprocesses to find
-// their sibling files. Pass "" to leave ctx unchanged.
-func WithRoot(ctx context.Context, path string) context.Context {
-	if path == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, rootKey{}, path)
+// WithRoot binds invocation scope without using the process-global fallback.
+func WithRoot(ctx context.Context, root string) context.Context {
+	return context.WithValue(ctx, rootKey{}, root)
 }
 
 // RootFromContext returns the active plugin root attached to ctx, if any.
@@ -183,6 +176,11 @@ func activePluginRoot(ctx context.Context) string {
 	if r, ok := RootFromContext(ctx); ok {
 		return r
 	}
+	if ctx != nil {
+		if _, scoped := ctx.Value(registryKey{}).(*Registry); scoped {
+			return ""
+		}
+	}
 	if fn, ok := rootProvider.Load().(func() string); ok && fn != nil {
 		return fn()
 	}
@@ -192,10 +190,15 @@ func activePluginRoot(ctx context.Context) string {
 // FindPluginRootForPath returns the plugin root that contains the given path,
 // or "" if no enabled plugin matches.
 func FindPluginRootForPath(path string) string {
+	return defaultRegistry.RootForPath(path)
+}
+
+// RootForPath resolves a definition within this session's enabled plugins.
+func (r *Registry) RootForPath(path string) string {
 	if path == "" {
 		return ""
 	}
-	for _, p := range defaultRegistry.GetEnabled() {
+	for _, p := range r.ListEnabled() {
 		if strings.HasPrefix(path, p.Path+"/") || path == p.Path {
 			return p.Path
 		}
@@ -209,7 +212,7 @@ func FindPluginRootForPath(path string) string {
 //
 // Per plugin (always emitted):
 //
-//	CUBE_PLUGIN_ROOT_<UPPER_NAME>=<path>   SAN_PLUGIN_ROOT_<UPPER_NAME>=<path>   CLAUDE_PLUGIN_ROOT_<UPPER_NAME>=<path>
+//	SAN_PLUGIN_ROOT_<UPPER_NAME>=<path>   CLAUDE_PLUGIN_ROOT_<UPPER_NAME>=<path>
 //
 // Unqualified alias (active plugin root) — sourced in priority order:
 //
@@ -219,16 +222,16 @@ func FindPluginRootForPath(path string) string {
 //
 //  3. The sole enabled plugin's path, if exactly one is enabled
 //
-//     CUBE_PLUGIN_ROOT=<path>   SAN_PLUGIN_ROOT=<path>   CLAUDE_PLUGIN_ROOT=<path>
+//     SAN_PLUGIN_ROOT=<path>   CLAUDE_PLUGIN_ROOT=<path>
 func PluginEnv(ctx context.Context) []string {
-	enabled := defaultRegistry.GetEnabled()
+	enabled := registryFromContext(ctx).ListEnabled()
 	if len(enabled) == 0 {
 		return nil
 	}
 
 	var out []string
 	for _, p := range enabled {
-		out = append(out, setting.EnvPairF("PLUGIN_ROOT_%s", envSafeName(p.Name()), p.Path)...)
+		out = append(out, setting.EnvPair("PLUGIN_ROOT_"+envSafeName(p.Name()), p.Path)...)
 	}
 
 	root := activePluginRoot(ctx)

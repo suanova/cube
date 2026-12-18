@@ -1,29 +1,107 @@
 package subagent
 
 import (
+	"context"
+	"fmt"
+
 	"github.com/genai-io/san/internal/core"
-	"github.com/genai-io/san/internal/log"
-	"go.uber.org/zap"
+	"github.com/genai-io/san/internal/session"
+	"github.com/genai-io/san/internal/tool"
 )
 
-// persistSubagentSession saves the subagent conversation to disk if a session store is configured.
-// Returns the session ID and transcript path (both empty if not persisted).
-func (e *Executor) persistSubagentSession(agentName, modelID, description string, messages []core.Message) (string, string) {
-	if e.sessionStore == nil || e.parentSessionID == "" {
-		return "", ""
-	}
+type continuationState struct {
+	storeOwner                     *session.Store
+	parentOwner                    *session.Session
+	persistenceErr                 error
+	originalPrompt                 string
+	reminders                      []string
+	cfg                            *runConfig
+	req                            tool.AgentExecRequest
+	cwd, sessionID, parent, taskID string
+}
 
-	title := description
-	if title == "" {
-		title = agentName
+func newContinuationState(run *preparedRun, parent, taskID string) *continuationState {
+	state := &continuationState{originalPrompt: run.originalPrompt, reminders: run.reminders, cfg: run.cfg, req: run.req, cwd: run.cwd, parent: parent, taskID: taskID}
+	state.req.OnIdentity = nil
+	state.req.OnActivity, state.req.OnQuestion = nil, nil
+	state.req.OnTextDelta, state.req.OnTextEnd = nil, nil
+	state.req.OnToolStart, state.req.OnToolResult = nil, nil
+	return state
+}
+
+// acceptContinuationInput binds the exact native prompt before async execution
+// and before returning a positive SendMessage acknowledgement to its sender.
+func (e *Executor) acceptContinuationInput(ctx context.Context, run *preparedRun) error {
+	message := core.UserMessage(fmt.Sprintf("Continuation (previous execution: %s; current cwd: %s). Verify current filesystem/external state before retrying any interrupted tool with unknown outcome.\n", run.priorFailure, run.currentCwd())+run.req.Prompt, nil)
+	message.ID = core.NewMessageID()
+	var source *session.EventRef
+	if run.req.SourceSession != "" || run.req.SourceSeq != 0 {
+		if run.req.SourceSession == "" || run.req.SourceSeq == 0 {
+			return fmt.Errorf("incomplete continuation input source")
+		}
+		source = &session.EventRef{Session: run.req.SourceSession, Seq: run.req.SourceSeq}
 	}
-	sessionID, transcriptPath, err := e.sessionStore.SaveSubagentConversation(e.parentSessionID, title, modelID, e.cwd, messages)
+	if err := run.recording.AcceptInput(ctx, message, source); err != nil {
+		return err
+	}
+	run.continuationInput = &message
+	return nil
+}
+
+func (e *Executor) openSession(ctx context.Context, run *preparedRun) error {
+	if run.store == nil {
+		return fmt.Errorf("agent execution requires session persistence")
+	}
+	if run.recording != nil {
+		return nil
+	}
+	parentID := ""
+	if run.parent != nil {
+		if err := run.parent.Err(); err != nil {
+			return err
+		}
+		parentID = run.parent.ID()
+	}
+	state := run.checkpoint
+	if run.req.ResumeTaskID != "" {
+		if state == nil || state.sessionID == "" || state.storeOwner != run.store || state.parentOwner != run.parent || state.parent != parentID || state.taskID != run.req.TaskID {
+			return fmt.Errorf("missing, damaged or mismatched continuation identity")
+		}
+		if state.persistenceErr != nil {
+			return fmt.Errorf("native history persistence failed; inspect/repair child transcript before continuing: %w", state.persistenceErr)
+		}
+		child, err := run.store.Open(ctx, state.sessionID)
+		if err != nil {
+			return err
+		}
+		snapshot := child.Snapshot()
+		link := snapshot.Identity().Parent
+		validLink := link == nil && parentID == ""
+		if link != nil {
+			validLink = link.Session == state.parent && link.CallID == state.req.ParentToolCallID
+		}
+		if !validLink || len(snapshot.Messages()) == 0 {
+			_ = child.Close()
+			return fmt.Errorf("child session identity or history mismatch")
+		}
+		run.recording, run.history = child, snapshot.Messages()
+		return nil
+	}
+	provider, model, mode := run.cfg.provider.Name(), run.cfg.modelID, string(run.cfg.permMode)
+	opts := session.CreateOptions{AgentID: run.req.TaskID, InitialCWD: run.currentCwd(), Config: &session.EventConfig{Provider: &provider, Model: &model, Mode: &mode}}
+	var child *session.Session
+	var err error
+	if run.parent != nil {
+		child, err = run.parent.CreateChild(ctx, run.req.ParentToolCallID, opts)
+	} else {
+		child, err = run.store.Create(ctx, opts)
+	}
 	if err != nil {
-		log.Logger().Warn("Failed to persist subagent session",
-			zap.String("agent", agentName),
-			zap.Error(err),
-		)
-		return "", ""
+		return err
 	}
-	return sessionID, transcriptPath
+	run.recording = child
+	if state != nil {
+		state.sessionID, state.parentOwner, state.storeOwner = child.ID(), run.parent, run.store
+	}
+	return nil
 }

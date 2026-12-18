@@ -1,7 +1,10 @@
 # Binary
 bin/
+_site/
 /cube
 cube_*
+/san
+san_*
 *.tar.gz
 
 # Environment
@@ -27,17 +30,20 @@ coverage.out
 .cube/*
 !.cube/skills/
 !.cube/personas/
+!.cube/workflows/
 .san/*
 !.san/skills/
 !.san/personas/
+!.san/workflows/
+.agents/
 .claude/
 .mcp.json
 CLAUDE.md
 CLAUDE.local.md
 CUBE.md
 CUBE.local.md
+AGENTS.local.md
 .autodev/
 /layercheck
 knowledge/.sync-artifacts/
 knowledge/.upstream-cache/
-

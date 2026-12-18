@@ -3,14 +3,16 @@ package skill
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 
-	"github.com/genai-io/san/internal/atomicfile"
-	"github.com/genai-io/san/internal/confdir"
+	"github.com/genai-io/san/internal/infra/atomicfile"
+	"github.com/genai-io/san/internal/infra/confdir"
+	"github.com/genai-io/san/internal/setting"
 )
 
 // NewRegistry creates an empty skill registry.
@@ -24,13 +26,13 @@ func NewRegistry() *Registry {
 type Registry struct {
 	mu           sync.RWMutex
 	skills       map[string]*Skill
-	userStore    *Store // User-level store (~/.cube/skills.json)
+	userStore    *Store // User-level store (~/.san/skills.json)
 	projectStore *Store // Project-level store (.san/skills.json)
 	cwd          string // Current working directory for project store
 
 	// onStateChange fires every time a skill transitions between states.
-	// Used by the session recorder to emit skill.state.changed records.
-	// Called with the read lock NOT held — recorder may do I/O.
+	// Used by the session writer to emit skill.state.changed records.
+	// Called with the read lock NOT held — writer may do I/O.
 	onStateChange func(name, previous, current, caller string)
 
 	// personaSkills records the skills the active persona loaded into the
@@ -46,7 +48,7 @@ type StateChangeObserver func(name, previous, current, caller string)
 
 // SetStateChangeObserver registers a callback for state transitions. nil
 // clears it. Replaces any prior observer; the registry supports a single
-// recorder consumer at a time, which is enough today (one main session).
+// writer consumer at a time, which is enough today (one main session).
 func (r *Registry) SetStateChangeObserver(cb StateChangeObserver) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -55,6 +57,7 @@ func (r *Registry) SetStateChangeObserver(cb StateChangeObserver) {
 
 // Store handles persistence of skill states to a skills.json file.
 type Store struct {
+	mu     sync.RWMutex
 	path   string
 	states map[string]SkillState
 }
@@ -77,7 +80,7 @@ func NewStore(path string) (*Store, error) {
 	return store, nil
 }
 
-// NewUserStore creates a store for user-level settings (~/.cube/skills.json).
+// NewUserStore creates a store for user-level settings (~/.san/skills.json).
 func NewUserStore() (*Store, error) {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
@@ -123,16 +126,26 @@ func (s *Store) save() error {
 	return atomicfile.WriteJSON(s.path, storeData, 0o644)
 }
 
-// GetState returns the persisted state for a skill.
-func (s *Store) GetState(name string) (SkillState, bool) {
+// State returns the persisted state for a skill.
+func (s *Store) State(name string) (SkillState, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	state, ok := s.states[name]
 	return state, ok
 }
 
 // SetState sets and persists the state for a skill.
 func (s *Store) SetState(name string, state SkillState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.states[name] = state
 	return s.save()
+}
+
+func (s *Store) cloneStates() map[string]SkillState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return maps.Clone(s.states)
 }
 
 // Initialize loads all skills and applies persisted states.
@@ -192,8 +205,8 @@ func (r *Registry) List() []*Skill {
 	return skills
 }
 
-// GetEnabled returns all enabled or active skills.
-func (r *Registry) GetEnabled() []*Skill {
+// ListEnabled returns all enabled or active skills.
+func (r *Registry) ListEnabled() []*Skill {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -211,8 +224,8 @@ func (r *Registry) GetEnabled() []*Skill {
 	return skills
 }
 
-// GetActive returns all active skills (model-aware).
-func (r *Registry) GetActive() []*Skill {
+// ListActive returns all active skills (model-aware).
+func (r *Registry) ListActive() []*Skill {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -230,10 +243,9 @@ func (r *Registry) GetActive() []*Skill {
 	return skills
 }
 
-// SetState sets the state for a skill and persists it to the specified level.
+// SetState sets the state for a skill and persists it to scope's skills.json.
 // The name should be the full name (namespace:name or just name).
-// If userLevel is true, saves to ~/.cube/skills.json, otherwise to .cube/skills.json.
-func (r *Registry) SetState(name string, state SkillState, userLevel bool) error {
+func (r *Registry) SetState(name string, state SkillState, scope setting.Scope) error {
 	r.mu.Lock()
 	skill, ok := r.skills[name]
 	if !ok {
@@ -244,51 +256,44 @@ func (r *Registry) SetState(name string, state SkillState, userLevel bool) error
 	skill.State = state
 	observer := r.onStateChange
 	fullName := skill.FullName()
+	store := r.store(scope)
 	r.mu.Unlock()
 
-	// Persist to the appropriate store
 	var err error
-	if userLevel {
-		err = r.userStore.SetState(fullName, state)
-	} else {
-		err = r.projectStore.SetState(fullName, state)
+	if store != nil {
+		err = store.SetState(fullName, state)
 	}
 
-	// Fire observer after the write so the recorder sees the durable state
+	// Fire observer after the write so the writer sees the durable state
 	// transition, not a no-op or rollback-on-error.
 	if err == nil && observer != nil && previous != state {
-		level := "project"
-		if userLevel {
-			level = "user"
-		}
-		observer(fullName, string(previous), string(state), "user:/skills:"+level)
+		observer(fullName, string(previous), string(state), "user:/skills:"+string(scope))
 	}
 	return err
 }
 
-// GetStatesAt returns a copy of skill states from the specified level.
-func (r *Registry) GetStatesAt(userLevel bool) map[string]SkillState {
-	var src map[string]SkillState
-	if userLevel {
-		src = r.userStore.states
-	} else {
-		src = r.projectStore.states
+// StatesAt returns a copy of the skill states saved in scope.
+func (r *Registry) StatesAt(scope setting.Scope) map[string]SkillState {
+	r.mu.RLock()
+	s := r.store(scope)
+	r.mu.RUnlock()
+	if s != nil {
+		return s.cloneStates()
 	}
-	result := make(map[string]SkillState, len(src))
-	for k, v := range src {
-		result[k] = v
-	}
-	return result
+	return nil
 }
 
-// GetSkillsSection generates the body of the skills directory for the system
-// prompt. Only includes active skills (progressive loading — full instructions
-// arrive only when the Skill tool is invoked).
-//
-// Returns plain body text without the outer XML tag; the system catalog
-// wraps it in <skills>…</skills>.
-func (r *Registry) GetSkillsSection() string {
-	active := r.GetActive()
+// store is the skills.json store for scope.
+func (r *Registry) store(scope setting.Scope) *Store {
+	if scope == setting.ScopeUser {
+		return r.userStore
+	}
+	return r.projectStore
+}
+
+// PromptSection renders active skill descriptions; instructions are loaded on invocation.
+func (r *Registry) PromptSection() string {
+	active := r.ListActive()
 	if len(active) == 0 {
 		return ""
 	}
@@ -319,9 +324,9 @@ func (r *Registry) GetSkillsSection() string {
 	return sb.String()
 }
 
-// GetSkillInvocationPrompt returns the full skill content wrapped in XML for injection.
+// SkillInvocationPrompt returns the full skill content wrapped in XML for injection.
 // The name should be the full name (namespace:name or just name).
-func (r *Registry) GetSkillInvocationPrompt(name string) string {
+func (r *Registry) SkillInvocationPrompt(name string) string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -330,28 +335,31 @@ func (r *Registry) GetSkillInvocationPrompt(name string) string {
 		return ""
 	}
 
-	instructions := skill.GetInstructions()
+	return skill.InvocationPrompt()
+}
+
+// InvocationPrompt renders the skill's instructions and resource paths without arguments.
+func (s *Skill) InvocationPrompt() string {
+	instructions := s.Instructions()
 	if instructions == "" {
 		return ""
 	}
 
 	var sb strings.Builder
-	// Use FullName in the XML tag
-	fmt.Fprintf(&sb, "<skill-invocation name=\"%s\">\n", skill.FullName())
+	fmt.Fprintf(&sb, "<skill-invocation name=\"%s\">\n", s.FullName())
 
-	// Include script and reference paths so LLM knows correct locations
-	if skill.SkillDir != "" {
-		if len(skill.Scripts) > 0 {
+	if s.SkillDir != "" {
+		if len(s.Scripts) > 0 {
 			sb.WriteString("Available scripts (use Bash to execute):\n")
-			for _, script := range skill.Scripts {
-				fmt.Fprintf(&sb, "  - %s/scripts/%s\n", skill.SkillDir, script)
+			for _, script := range s.Scripts {
+				fmt.Fprintf(&sb, "  - %s/scripts/%s\n", s.SkillDir, script)
 			}
 			sb.WriteString("\n")
 		}
-		if len(skill.References) > 0 {
+		if len(s.References) > 0 {
 			sb.WriteString("Reference files (use Read when needed):\n")
-			for _, ref := range skill.References {
-				fmt.Fprintf(&sb, "  - %s/references/%s\n", skill.SkillDir, ref)
+			for _, ref := range s.References {
+				fmt.Fprintf(&sb, "  - %s/references/%s\n", s.SkillDir, ref)
 			}
 			sb.WriteString("\n")
 		}
@@ -383,17 +391,17 @@ func (r *Registry) IsEnabled(name string) bool {
 
 // SetEnabled sets the enabled state for a skill and persists it.
 // When enabled is true the skill moves to StateEnable; when false it moves to StateDisable.
-func (r *Registry) SetEnabled(name string, enabled bool, userLevel bool) error {
+func (r *Registry) SetEnabled(name string, enabled bool, scope setting.Scope) error {
 	state := StateEnable
 	if !enabled {
 		state = StateDisable
 	}
-	return r.SetState(name, state, userLevel)
+	return r.SetState(name, state, scope)
 }
 
-// GetDisabledAt returns a map of skill names that are disabled at the given level.
-func (r *Registry) GetDisabledAt(userLevel bool) map[string]bool {
-	states := r.GetStatesAt(userLevel)
+// DisabledAt returns the skill names disabled in scope.
+func (r *Registry) DisabledAt(scope setting.Scope) map[string]bool {
+	states := r.StatesAt(scope)
 	result := make(map[string]bool)
 	for name, state := range states {
 		if state == StateDisable {
@@ -401,12 +409,6 @@ func (r *Registry) GetDisabledAt(userLevel bool) map[string]bool {
 		}
 	}
 	return result
-}
-
-// PromptSection returns the rendered skills section for the system prompt.
-// This is an alias for GetSkillsSection to satisfy the Service interface.
-func (r *Registry) PromptSection() string {
-	return r.GetSkillsSection()
 }
 
 // NewRegistryForTest creates a Registry with pre-populated skills and stores.

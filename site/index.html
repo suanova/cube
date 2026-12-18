@@ -3,328 +3,240 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Cube — Minimal overhead. Maximum agent.</title>
-<meta name="description" content="Cube is an open-source terminal agent runtime: one 12 MB Go binary, ~2.3k tokens of harness, no Node.js or Python. Prompt, tools, providers and extensions all stay yours to change.">
-<meta property="og:title" content="Cube — Minimal overhead. Maximum agent.">
-<meta property="og:description" content="Small context, native speed, open all the way down. An open-source terminal agent runtime in one 12 MB Go binary.">
+<meta name="theme-color" content="#f6f5f1">
+<title>Cube — Open-Source AI Terminal Coding Agent in Go</title>
+<meta name="description" content="Cube is a lightweight, open-source AI terminal coding agent in one native Go binary. Model-agnostic, lean context (~2.3k tokens), multi-agent coordination, and full execution control.">
+<link rel="canonical" href="https://genai-io.github.io/san/">
+<link rel="alternate" hreflang="en" href="https://genai-io.github.io/san/">
+<link rel="alternate" hreflang="zh-Hans" href="https://genai-io.github.io/san/index.zh.html">
+<link rel="alternate" hreflang="x-default" href="https://genai-io.github.io/san/">
+<link rel="alternate" type="application/rss+xml" title="Cube Blog (EN)" href="https://genai-io.github.io/san/feed.xml">
+<meta property="og:site_name" content="Cube">
+<meta property="og:locale" content="en_US">
+<meta property="og:locale:alternate" content="zh_CN">
+<meta property="og:title" content="Cube — Open-Source AI Terminal Coding Agent in Go">
+<meta property="og:description" content="Minimal overhead. Maximum agent. One native Go binary, model-agnostic, lean context, and multi-agent coordination.">
 <meta property="og:type" content="website">
-<meta property="og:url" content="https://genai-io.github.io/san/">
-<meta property="og:image" content="https://genai-io.github.io/san/san.png">
-<meta name="twitter:card" content="summary_large_image">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90' font-family='monospace'>%E2%9C%A6</text></svg>">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="icon" href="san.png">
 <link rel="stylesheet" href="style.css">
+<script src="site.js" defer></script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Cube",
+  "alternateName": "✦",
+  "url": "https://genai-io.github.io/san/",
+  "description": "An open-source, model-agnostic AI terminal coding agent distributed as a single native Go binary with minimal context overhead and multi-agent coordination.",
+  "applicationCategory": "DeveloperApplication",
+  "operatingSystem": "macOS, Linux, Windows",
+  "license": "https://www.apache.org/licenses/LICENSE-2.0",
+  "codeRepository": "https://github.com/suanova/cube",
+  "downloadUrl": "https://github.com/suanova/cube/releases",
+  "image": "https://genai-io.github.io/san/og-image.png",
+  "inLanguage": "en",
+  "offers": {
+    "@type": "Offer",
+    "price": "0",
+    "priceCurrency": "USD"
+  }
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "FAQPage",
+  "mainEntity": [
+    {
+      "@type": "Question",
+      "name": "What is Cube?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Cube is an open-source, model-agnostic AI terminal coding agent distributed as a single native Go binary under the Apache 2.0 license. It runs on macOS, Linux, and Windows with no Node.js or Python runtime required."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Which AI models and providers does Cube support?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Cube supports Anthropic, OpenAI (API and ChatGPT subscription), GitHub Copilot, Google (Gemini API and Vertex AI), DeepSeek, Moonshot, Alibaba, MiniMax, Z.ai/GLM, Ollama local models, and custom OpenAI-compatible endpoints. Switch anytime with /models."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "How is Cube different from Claude Code?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Cube is fully open source (Apache 2.0), model-agnostic, and compiled into a single native Go binary (under 10 MB download) with ~2.3k tokens of first-turn harness overhead, compared to Claude Code's proprietary Node.js CLI and ~20.9k tokens of baseline harness context."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "Does Cube support MCP servers, skills, and Claude permission rules?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Yes. Cube supports MCP servers over stdio and HTTP, SKILL.md skills, plugins, lifecycle hooks, AGENTS.md project instructions, and Claude Code permission rule syntax."
+      }
+    },
+    {
+      "@type": "Question",
+      "name": "How does Cube coordinate multiple agents?",
+      "acceptedAnswer": {
+        "@type": "Answer",
+        "text": "Cube supports foreground and background subagents, in-process agent messaging, cross-session /group collaboration across separate terminals, and Flow blueprints with step checkpoints."
+      }
+    }
+  ]
+}
+</script>
 </head>
 <body>
-
-<nav id="nav">
+<a class="skip-link" href="#top">Skip to content</a>
+<nav id="nav" aria-label="Main navigation">
   <div class="wrap">
-    <span class="logo"><a href="#top">&lt; SAN <span class="spark">✦</span> /&gt;</a></span>
-    <button class="nav-toggle" aria-label="Toggle menu" aria-expanded="false" onclick="toggleNav(this)">≡</button>
+    <span class="logo"><a href="#top"><img class="logo-mark" src="logo.svg" alt="" width="28" height="25"><span class="wordmark">Cube<span class="spark">✦</span></span></a></span>
+    <button class="nav-toggle" aria-label="Toggle menu" aria-controls="nav-links" aria-expanded="false">Menu</button>
     <div class="nav-links" id="nav-links">
-      <a href="#why">Why</a>
-      <a href="#benchmark">Benchmark</a>
-      <a href="#community">Community</a>
+      <a href="#why">Why Cube</a><a href="#benchmark">Benchmark</a><a href="#community">Upstream community</a>
       <span class="nav-sep" aria-hidden="true"></span>
-      <a href="intro.html">Intro</a>
-      <a href="getting-started.html">Start</a>
-      <a href="docs.html">Docs</a>
+      <a href="getting-started.html">Get started</a><a href="docs.html">Docs</a>
       <span class="lang-switch">
-        <button class="lang-btn" id="lang-btn" aria-haspopup="listbox" aria-expanded="false">
-          <span id="lang-label"></span>
-          <svg class="lang-arrow" width="8" height="6" viewBox="0 0 8 6"><path d="M0 0l4 6 4-6" fill="currentColor"/></svg>
-        </button>
-        <div class="lang-menu" id="lang-menu" role="listbox"></div>
+        <button class="lang-btn" id="lang-btn" aria-controls="lang-menu" aria-expanded="false"><span id="lang-label">EN</span><span aria-hidden="true">⌄</span></button>
+        <div class="lang-menu" id="lang-menu"><a href="index.html" lang="en" hreflang="en">EN</a><a href="index.zh.html" lang="zh" hreflang="zh">中文</a></div>
       </span>
-      <a class="nav-cta" href="https://github.com/suanova/cube">★ GitHub</a>
+      <a class="nav-cta" href="https://github.com/suanova/cube">GitHub</a>
     </div>
   </div>
 </nav>
-
-<header class="hero" id="top">
-  <div class="wrap">
+<main id="top">
+<header class="hero">
+  <div class="wrap hero-layout">
     <div class="hero-head">
-      <span class="kicker load-up d1">Open source · Apache-2.0</span>
-      <h1 class="load-up d2">Minimal overhead.<br>Maximum <em>agent</em>.</h1>
-      <p class="sub load-up d3">Cube is an open-source terminal agent runtime: one native Go binary, no Node.js or Python. Everything the model touches — prompt, tools, providers, extensions — stays yours to change.</p>
-      <div class="metrics load-up d4">
-        <span><b>~0.01s</b> cold start</span>
-        <span><b>~12 MB</b> binary</span>
-        <span><b>~2.3k</b> tokens of harness</span>
-        <span><b>zero</b> runtime deps</span>
+      <span class="kicker">Open-source terminal agent</span>
+      <h1>Minimal overhead.<br>Maximum <em>agent</em>.</h1>
+      <p class="sub">One native binary. Your choice of model. Shape agent behavior and coordinate work across agents, with control at every step.</p>
+      <div class="hero-actions">
+        <a class="btn btn-primary" href="getting-started.html">Get started</a>
+        <a class="text-link" href="#intro">Watch the intro →</a>
+      </div>
+      <div class="hero-proof" aria-label="Key metrics">
+        <span class="proof-pill"><span class="proof-dot blue" aria-hidden="true"></span><strong>&lt;10 MB</strong> native Go</span>
+        <span class="proof-pill"><span class="proof-dot violet" aria-hidden="true"></span><strong>~2.3k</strong> harness tokens</span>
+        <span class="proof-pill"><span class="proof-dot crimson" aria-hidden="true"></span><strong>15+</strong> model providers</span>
       </div>
     </div>
-
-    <div class="screen-frame load-up d4">
-      <div class="intro-embed">
-        <iframe src="intro.html?theme=dark" title="Cube — animated intro" loading="lazy" allow="fullscreen"></iframe>
+    <div class="hero-install">
+      <p class="install-heading">Start with Cube</p>
+      <div class="install">
+        <div class="install-tabs" role="tablist" aria-label="Install method">
+          <button class="install-tab active" id="tab-script" role="tab" aria-controls="install-panel" aria-selected="true" data-cmd="curl -fsSL https://raw.githubusercontent.com/suanova/cube/main/install.sh | bash">Script</button>
+          <button class="install-tab" id="tab-windows" role="tab" aria-controls="install-panel" aria-selected="false" tabindex="-1" data-cmd="irm https://raw.githubusercontent.com/suanova/cube/main/install.ps1 | iex">Windows</button>
+        </div>
+        <div class="install-body" id="install-panel" role="tabpanel" aria-labelledby="tab-script" tabindex="0">
+          <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/suanova/cube/main/install.sh | bash</code>
+          <button class="copy-btn" data-copy="install-cmd" aria-live="polite">Copy</button>
+        </div>
       </div>
-    </div>
-    <p class="intro-cap load-up d4"><a href="intro.html" target="_blank" rel="noopener">Watch full screen ↗</a></p>
-
-    <div class="hero-actions load-up d5">
-      <a class="btn btn-primary" href="getting-started.html">Get started →</a>
-      <a class="btn btn-ghost" href="https://github.com/suanova/cube">View on GitHub</a>
-    </div>
-
-    <div class="install-bar load-up d6">
-      <span class="prompt">$</span>
-      <code id="install-cmd">curl -fsSL https://raw.githubusercontent.com/suanova/cube/main/install.sh | bash</code>
-      <button class="copy-btn" onclick="copyInstall(this)">Copy</button>
-    </div>
-
-    <div class="badges load-up d6">
-      <a href="https://github.com/suanova/cube/releases"><img src="https://img.shields.io/github/v/release/suanova/cube?style=flat-square&color=0d9488" alt="Release"></a>
-      <a href="https://github.com/suanova/cube/stargazers"><img src="https://img.shields.io/github/stars/suanova/cube?style=flat-square&color=14b8a6" alt="Stars"></a>
-      <img src="https://img.shields.io/badge/license-Apache%202.0-0b7d72?style=flat-square" alt="License">
+      <p class="install-note">macOS, Linux &amp; Windows · Apache 2.0<br><a href="https://github.com/suanova/cube/releases">Cube releases and downloads</a></p>
     </div>
   </div>
 </header>
-
-<section id="features">
+<section id="intro" class="intro-section" aria-labelledby="intro-title">
   <div class="wrap">
     <div class="section-head">
-      <span class="kicker">Features</span>
-      <h2 class="section-title">Open <em>by design</em></h2>
-      <p class="section-sub">Every layer is swappable at runtime. No lock-in.</p>
+      <span class="kicker">A quick introduction</span>
+      <h2 class="section-title" id="intro-title">Meet Cube in 55 seconds.</h2>
+      <p class="section-sub">From choosing a model to working across agents. The original comic tour, at your pace. Model names and limits are illustrative; <a href="#benchmark">performance figures are version-specific</a>.</p>
     </div>
-    <div class="grid">
-      <div class="card reveal">
-        <span class="idx">01</span>
-        <h3><span class="ico">🔌</span> Multi-LLM providers</h3>
-        <p>Bring any LLM — from Anthropic to Z.ai. Switch with <code>/models</code>.</p>
-      </div>
-      <div class="card reveal">
-        <span class="idx">02</span>
-        <h3><span class="ico">🔍</span> Pluggable search</h3>
-        <p>Exa, Tavily, Brave, or Serper. Switch with <code>/search</code>.</p>
-      </div>
-      <div class="card reveal">
-        <span class="idx">03</span>
-        <h3><span class="ico">🧩</span> Skills &amp; extensions</h3>
-        <p>Skills, plugins, MCP servers, and subagents — Claude Code compatible, run unmodified.</p>
-      </div>
-      <div class="card reveal">
-        <span class="idx">04</span>
-        <h3><span class="ico">🎭</span> Personas</h3>
-        <p>Persona bundles define reusable profiles with system prompt parts, skills, subagent visibility, and config overlays.</p>
-      </div>
-      <div class="card reveal">
-        <span class="idx">05</span>
-        <h3><span class="ico">⚡</span> Native performance</h3>
-        <p>A single Go binary. 12 MB, ~0.01s startup, no runtime.</p>
-      </div>
-      <div class="card reveal">
-        <span class="idx">06</span>
-        <h3><span class="ico">💾</span> Session persistence</h3>
-        <p>Sessions auto-save, resume, and fork, with automatic context compaction.</p>
-      </div>
-      <div class="card wide reveal">
-        <span class="idx">07</span>
-        <div>
-          <h3><span class="ico">✦</span> Self-evolving <span class="soon">Level 1 · live</span></h3>
-          <p>Every few turns, a background reviewer distills your recent work into durable memory and reusable skills — so the agent levels up as you work, no manual tuning. Level 1 is live today; deeper levels are on the way.</p>
-        </div>
-        <div class="levels">
-          <span class="level live"><b>Lv.1</b> Curious</span>
-          <span class="arrow">→</span>
-          <span class="level"><b>Lv.10</b> Better</span>
-          <span class="arrow">→</span>
-          <span class="level"><b>Lv.50</b> Stronger</span>
-          <span class="arrow">→</span>
-          <span class="level"><b>Lv.∞</b> Legendary</span>
-        </div>
-      </div>
+    <div class="intro-player" id="intro-player">
+      <img class="intro-poster" src="intro-poster.webp" width="1280" height="720" alt="Preview of the original San comic" loading="lazy">
+    </div>
+    <div class="intro-actions">
+      <a class="btn btn-primary" href="intro.html" id="intro-play" aria-controls="intro-player"><span aria-hidden="true">▶&nbsp;</span> Watch intro · 55s</a>
+      <button class="btn btn-ghost" id="intro-pause" type="button" hidden>Pause</button>
+      <button class="btn btn-ghost" id="intro-replay" type="button" hidden>Replay</button>
+      <a class="text-link" href="intro.html">Open standalone ↗</a>
+      <span class="intro-status" id="intro-status" role="status"></span>
     </div>
   </div>
 </section>
-
-<section id="deploy" style="background: var(--bg-soft);">
+<section id="why">
   <div class="wrap">
     <div class="section-head">
-      <span class="kicker">Deploy anywhere</span>
-      <h2 class="section-title">One binary. <em>Runs anywhere.</em></h2>
-      <p class="section-sub">A single ~12&nbsp;MB binary, zero runtime dependencies — the same file runs unchanged on a laptop, a cloud node, or a 256&nbsp;MB edge device.</p>
+      <span class="kicker">Why Cube</span>
+      <h2 class="section-title">Less framework. More room to work.</h2>
+      <p class="section-sub">Lightweight by design, adaptable to how you work. The essentials for capable agents, without prescribing how you use them.</p>
     </div>
-    <div class="deploy-targets">
-      <span class="pill">💻 macOS &amp; Linux laptops</span>
-      <span class="pill">☁️ Cloud nodes &amp; VMs</span>
-      <span class="pill">📟 ARM edge devices</span>
-      <span class="pill">🐳 <code>scratch</code> containers</span>
-      <span class="pill">⚙️ CI steps &amp; lifecycle hooks</span>
-      <span class="pill">🔒 Air-gapped &amp; locked-down hosts</span>
+    <div class="trigram">
+      <article class="stroke">
+        <div class="rail"><span class="glyph">01</span><span class="name">Lightweight</span></div>
+        <div class="body"><h3>Small footprint. Fast start.</h3><p>One native Go binary, no Node.js or Python runtime. A lean harness leaves more context for your task.</p><p class="more"><a href="#benchmark">See measurements and versions →</a></p></div>
+      </article>
+      <article class="stroke">
+        <div class="rail"><span class="glyph">02</span><span class="name">Your harness</span></div>
+        <div class="body"><h3>Your model. Your way of working.</h3><p>A model-agnostic runtime with configurable system prompts, personas, skills, and tools. Shape agent behavior to match the way you work.</p><p class="more"><a href="models.html">Supported models &amp; providers →</a> · <a href="https://github.com/suanova/cube/blob/main/docs/concepts/context-management.md#request-layout">Model request layout →</a></p></div>
+      </article>
+      <article class="stroke">
+        <div class="rail"><span class="glyph">03</span><span class="name">Collaboration</span></div>
+        <div class="body"><h3>One task. More than one agent.</h3><p>Delegate to subagents and exchange messages across live sessions. Split the work without losing the thread.</p><div class="keys"><span>/group</span></div></div>
+      </article>
+      <article class="stroke">
+        <div class="rail"><span class="glyph">04</span><span class="name">Control &amp; inspection</span></div>
+        <div class="body"><h3>Decide what runs. See what happened.</h3><p>Configure execution permissions and inspect model context and tool calls. Set the agent's scope, then review the run rather than guessing.</p><div class="keys"><span>Shift+Tab</span><span>cube inspector</span></div></div>
+      </article>
     </div>
-    <p class="bench-note">No Node.js, no Python, no <code>node_modules</code>. <a href="https://github.com/suanova/cube/blob/main/docs/operations/footprint.md">Why small matters &amp; where it runs →</a></p>
+    <div class="providers-strip">
+      <div class="providers-label">
+        <span>Works with your model &amp; subscription</span>
+        <a href="models.html">See all 15 providers →</a>
+      </div>
+      <div class="providers-pills">
+        <a class="provider-chip" href="models.html">Anthropic Claude</a>
+        <a class="provider-chip" href="models.html">OpenAI &amp; ChatGPT</a>
+        <a class="provider-chip" href="models.html">GitHub Copilot</a>
+        <a class="provider-chip" href="models.html">Google Gemini &amp; Vertex AI</a>
+        <a class="provider-chip" href="models.html">DeepSeek</a>
+        <a class="provider-chip" href="models.html">Ollama Local</a>
+        <a class="provider-chip" href="models.html">Qwen / DashScope</a>
+        <a class="provider-chip" href="models.html">Z.ai GLM</a>
+        <a class="provider-chip" href="models.html">Moonshot Kimi</a>
+        <a class="provider-chip" href="models.html">Custom OpenAI-Compatible</a>
+      </div>
+    </div>
+    <p class="more"><a href="https://github.com/suanova/cube/blob/main/docs/features.md">All features</a> · <a href="https://github.com/suanova/cube/blob/main/docs/concepts/architecture.md">Architecture</a> · <a href="blog.html">Cube blog</a></p>
   </div>
 </section>
-
-<section id="footprint">
+<section id="benchmark" class="band">
   <div class="wrap">
-    <div class="section-head">
-      <span class="kicker">Footprint</span>
-      <h2 class="section-title">Small and fast, <em>by design</em></h2>
-      <p class="section-sub">Same model (<span class="mono">claude-sonnet-4-6</span>), same tasks, on Apple Silicon — measured against Claude Code for reference.</p>
-    </div>
-    <div class="bench-wrap reveal">
+    <div class="section-head"><span class="kicker">Benchmark</span><h2 class="section-title">A smaller runtime, measured.</h2><p class="section-sub">Against Claude Code on Apple Silicon, with the same model (<code>claude-sonnet-4-6</code>) and tasks. Results are specific to the versions below.</p></div>
+    <div class="bench-wrap" tabindex="0" role="region" aria-label="Benchmark comparison">
       <table>
-        <thead>
-          <tr><th>Metric</th><th>Cube</th><th>Claude Code</th><th>Difference</th></tr>
-        </thead>
+        <thead><tr><th scope="col">Metric</th><th scope="col">San (upstream)</th><th scope="col">Claude Code</th><th scope="col">Comparison</th></tr></thead>
         <tbody>
-          <tr><td>Download size</td><td>12 MB</td><td>63 MB + Node 112 MB</td><td class="adv">5× smaller</td></tr>
-          <tr><td>Disk footprint</td><td>38 MB</td><td>175 MB</td><td class="adv">4.6× smaller</td></tr>
-          <tr><td>Startup time</td><td>~0.01s</td><td>~0.20s</td><td class="adv">20× faster</td></tr>
-          <tr><td>Startup memory</td><td>~32 MB</td><td>~189 MB</td><td class="adv">5.8× less</td></tr>
-          <tr><td>Simple task</td><td>~2.4s / 39 MB</td><td>~10.4s / 286 MB</td><td class="adv">4.3× faster</td></tr>
-          <tr><td>Tool-use task</td><td>~3.3s / 39 MB</td><td>~26.0s / 285 MB</td><td class="adv">7.9× faster</td></tr>
+          <tr><td>Download size</td><td><strong>12 MB</strong></td><td>63 MB + Node 112 MB</td><td class="adv"><span class="bar-cell"><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="width:20%"></span></span>5× smaller¹</span></td></tr>
+          <tr><td>Disk footprint</td><td><strong>38 MB</strong></td><td>175 MB</td><td class="adv"><span class="bar-cell"><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="width:22%"></span></span>4.6× smaller</span></td></tr>
+          <tr><td>Startup time (<code>version</code>)</td><td><strong>~0.01s</strong></td><td>~0.20s</td><td class="adv"><span class="bar-cell"><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="width:6%"></span></span>20× faster</span></td></tr>
+          <tr><td>Startup memory</td><td><strong>~32 MB</strong></td><td>~189 MB</td><td class="adv"><span class="bar-cell"><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="width:17%"></span></span>5.8× less</span></td></tr>
+          <tr><td>Simple task</td><td><strong>~2.4s / 39 MB</strong></td><td>~10.4s / 286 MB</td><td class="adv"><span class="bar-cell"><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="width:23%"></span></span>4.3× faster</span></td></tr>
+          <tr><td>Tool-use task</td><td><strong>~3.3s / 39 MB</strong></td><td>~26.0s / 285 MB</td><td class="adv"><span class="bar-cell"><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="width:13%"></span></span>7.9× faster</span></td></tr>
+          <tr><td>Harness context²</td><td><strong>~2.3k tokens</strong></td><td>~20.9k tokens</td><td class="adv"><span class="bar-cell"><span class="bar-track" aria-hidden="true"><span class="bar-fill" style="width:11%"></span></span>~9× leaner</span></td></tr>
         </tbody>
       </table>
     </div>
-    <p class="bench-note">Cube runs Claude Code's skills, plugins, and MCP unmodified — the gap is a native Go binary vs a Node.js runtime. <a href="https://github.com/suanova/cube/blob/main/docs/operations/benchmark.md">Reproduce the numbers →</a></p>
+    <p class="bench-note">These are upstream San benchmarks, not Cube measurements. Task figures are wall time / peak RSS in print mode; network and API latency vary. Startup measures the <code>version</code> command, not time to an interactive prompt. ¹ Download comparison excludes the additional Node runtime. ² Harness context is system prompt + tool schemas on an empty first turn, measured separately on San v1.22.0 vs Claude Code v2.1.220. All other rows are from the San v1.13.2 / Claude Code v2.1.112 run. <a href="https://github.com/suanova/cube/blob/main/docs/operations/benchmark.md">Method and reproduction →</a></p>
   </div>
 </section>
-
-<section style="background: var(--bg-soft);">
+<section id="community" class="band">
   <div class="wrap">
-    <div class="cta-box reveal">
-      <span class="kicker" style="justify-content:center;">Get started</span>
-      <h2>Try it in 30 seconds</h2>
-      <p>Open source under Apache 2.0. Star the repo if it's useful — it genuinely helps.</p>
-      <div class="hero-actions">
-        <a class="btn btn-primary" href="https://github.com/suanova/cube">★ Star on GitHub</a>
-        <a class="btn btn-ghost" href="getting-started.html">Get started</a>
-      </div>
+    <div class="section-head"><span class="kicker">Community</span><h2 class="section-title">Upstream San community</h2><p class="section-sub">Cube is a fork of <a href="https://github.com/genai-io/san">upstream San</a>. The WeChat and Slack channels below are San’s.</p></div>
+    <div class="community-row">
+      <div class="community-card"><h3>WeChat</h3><p class="community-copy">关注公众号「极客外传」· 回复 san 或 三 入群</p></div>
+      <div class="community-card"><h3>Slack</h3><p class="community-copy"><a href="https://join.slack.com/t/sanaico/shared_invite/zt-3zvfr8v6f-dchFpvpufY7fKA7tG7lhIg">Join upstream San’s Slack →</a></p></div>
     </div>
   </div>
 </section>
-
-<section id="community">
-  <div class="wrap">
-    <div class="section-head">
-      <span class="kicker">Community</span>
-      <h2 class="section-title">Join the <em>conversation</em></h2>
-      <p class="section-sub">Two ways in — WeChat for the Chinese community, Slack for everyone else.</p>
-    </div>
-    <div class="qr-row reveal">
-      <div class="qr-card">
-        <img src="wechat.jpg" alt="WeChat official account 极客外传 QR code" width="200" height="200" loading="lazy">
-        <p class="qr-cap">关注公众号「极客外传」· 回复 <span class="mono">san</span> 或 <span class="mono">三</span> 入群</p>
-      </div>
-      <div class="qr-card">
-        <img src="slack.png" alt="Cube Slack QR code" width="200" height="200" loading="lazy">
-        <p class="qr-cap">Scan or <a href="https://join.slack.com/t/sanaico/shared_invite/zt-3zvfr8v6f-dchFpvpufY7fKA7tG7lhIg">join us on Slack</a></p>
-      </div>
-    </div>
-  </div>
-</section>
-
-<footer>
-  <div class="wrap">
-    <span class="brand">© <span id="year"></span> <span class="san">Cube 三</span> · Apache 2.0</span>
-    <span>
-      <a href="https://github.com/suanova/cube">GitHub</a> ·
-      <a href="https://github.com/suanova/cube/tree/main/docs">Docs</a> ·
-      <a href="https://github.com/suanova/cube/blob/main/CONTRIBUTING.md">Contributing</a>
-    </span>
-  </div>
-</footer>
-
-<script>
-  // Copy install command
-  function copyInstall(btn) {
-    const text = document.getElementById('install-cmd').innerText;
-    navigator.clipboard.writeText(text).then(() => {
-      const old = btn.innerText;
-      btn.innerText = 'Copied!';
-      setTimeout(() => btn.innerText = old, 1500);
-    });
-  }
-  document.getElementById('year').innerText = new Date().getFullYear();
-
-  // Mobile nav toggle
-  function toggleNav(btn) {
-    const nav = document.getElementById('nav');
-    const open = nav.classList.toggle('open');
-    btn.setAttribute('aria-expanded', open);
-  }
-  // Close the mobile menu after tapping a link
-  document.querySelectorAll('#nav-links a').forEach(a =>
-    a.addEventListener('click', () => document.getElementById('nav').classList.remove('open')));
-
-  // Nav gains a solid background once the page scrolls
-  const nav = document.getElementById('nav');
-  const onScroll = () => nav.classList.toggle('scrolled', window.scrollY > 8);
-  onScroll();
-  window.addEventListener('scroll', onScroll, { passive: true });
-
-  // Scroll-triggered reveals
-  const io = new IntersectionObserver((entries) => {
-    entries.forEach(e => { if (e.isIntersecting) { e.target.classList.add('in'); io.unobserve(e.target); } });
-  }, { threshold: 0.12, rootMargin: '0px 0px -8% 0px' });
-  document.querySelectorAll('.reveal').forEach((el, i) => {
-    el.style.transitionDelay = (i % 6) * 60 + 'ms';
-    io.observe(el);
-  });
-
-  // Scroll-spy: highlight the active in-page nav link
-  const spyLinks = [...document.querySelectorAll('#nav-links a[href^="#"]')];
-  const sections = spyLinks
-    .map(a => document.getElementById(a.getAttribute('href').slice(1)))
-    .filter(Boolean);
-  const spy = new IntersectionObserver((entries) => {
-    entries.forEach(e => {
-      if (e.isIntersecting) {
-        spyLinks.forEach(l => l.classList.toggle('active',
-          l.getAttribute('href') === '#' + e.target.id));
-      }
-    });
-  }, { rootMargin: '-45% 0px -50% 0px' });
-  sections.forEach(s => spy.observe(s));
-
-  // The intro is a fixed 1280x720 page embedded as an iframe; scale the whole
-  // iframe to the container width so the full animated stage is always shown.
-  (function () {
-    const box = document.querySelector('.intro-embed');
-    if (!box) return;
-    const frame = box.querySelector('iframe');
-    const scaleFrame = () => { frame.style.transform = 'scale(' + (box.clientWidth / 1280) + ')'; };
-    scaleFrame();
-    new ResizeObserver(scaleFrame).observe(box);
-  })();
-  // Language switcher — custom dropdown
-  (function() {
-    const LANGS = { en: { label: 'EN', ext: '.html' }, zh: { label: '中文', ext: '.zh.html' } };
-    const PAGES = new Set(['index', 'getting-started', 'docs']);
-    const page = location.pathname.split('/').pop() || 'index.html';
-    const base = PAGES.has(page.replace(/\.[a-z]{2}\.html$/, '').replace(/\.html$/, ''))
-      ? page.replace(/\.[a-z]{2}\.html$/, '').replace(/\.html$/, '') : 'index';
-    const m = page.match(/\.([a-z]{2})\.html$/);
-    const cur = m ? m[1] : 'en';
-    const label = document.getElementById('lang-label');
-    const menu = document.getElementById('lang-menu');
-    const btn = document.getElementById('lang-btn');
-    if (!label || !menu || !btn) return;
-    label.textContent = LANGS[cur].label;
-    Object.entries(LANGS).forEach(([code, lang]) => {
-      const opt = document.createElement('button');
-      opt.textContent = lang.label;
-      opt.dataset.code = code;
-      if (code === cur) opt.classList.add('active');
-      opt.addEventListener('click', function () { location.href = base + LANGS[this.dataset.code].ext; });
-      menu.appendChild(opt);
-    });
-    btn.addEventListener('click', function (e) {
-      e.stopPropagation();
-      const open = this.getAttribute('aria-expanded') === 'true';
-      this.setAttribute('aria-expanded', !open);
-      menu.classList.toggle('open');
-    });
-    document.addEventListener('click', function () {
-      menu.classList.remove('open');
-      btn.setAttribute('aria-expanded', 'false');
-    });
-  })();
-</script>
+</main>
+<footer><div class="wrap"><span>© <span id="year">2026</span> Cube · Apache 2.0</span><span><a href="https://github.com/suanova/cube">GitHub</a> · <a href="docs.html">Docs</a> · <a href="blog.html">Blog</a> · <a href="models.html">Models</a> · <a href="vs-claude-code.html">vs Claude Code</a> · <a href="feed.xml">RSS</a> · <a href="https://github.com/suanova/cube/blob/main/CONTRIBUTING.md">Contributing</a></span></div></footer>
 </body>
 </html>

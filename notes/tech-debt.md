@@ -5,8 +5,10 @@ This file tracks structural follow-ups that are not tied to a single feature.
 ## Current Candidates
 
 - Continue reducing root `internal/app` file size by lifecycle responsibility.
-- Document extension reload behavior across skills, commands, MCP, plugins, and
-  settings.
+
+## Resolved Contracts
+
+- Extension reload: [contract and boundaries](../docs/concepts/extension-model.md#reload-contract).
 
 ### Code refactors flagged by `docs/packages/*/Known Violations`
 
@@ -21,7 +23,7 @@ This file tracks structural follow-ups that are not tied to a single feature.
   ~~`tool` (6 methods)~~ — `*tool.Registry` direct.
   ~~`cron` (10 methods)~~ — `*cron.Scheduler` direct (renamed from
   `*Store`; methods schedule, persistence is a detail).
-  ~~`task` (8 methods)~~ — `*task.Manager` direct (tracks background
+  ~~`task` (8 methods)~~ — `*task.RunSet` direct (tracks background
   bash/subagent tasks).
   ~~`command` (7 methods)~~ — `*command.Registry` direct.
   ~~`llm` (8 methods)~~ — `*llm.Conn` direct (active provider/model/Store
@@ -47,8 +49,8 @@ This file tracks structural follow-ups that are not tied to a single feature.
 - ~~`docs/guides/` only contains `explore-mode.md`.~~ Added
   `getting-started.md`, `writing-a-skill.md`, `writing-a-subagent.md`,
   `writing-a-plugin.md`.
-- ~~`docs/design/decisions/` is empty.~~ Added
-  `0001-layered-package-architecture.md`.
+- ~~No architecture decision records.~~ Added
+  `docs/concepts/layered-package-architecture.md`.
 - ~~Infrastructure packages (`log`, `secret`, `filecache`, `markdown`)
   have no `docs/packages/*.md` page.~~ Added all four.
 

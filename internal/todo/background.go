@@ -8,7 +8,9 @@ import (
 
 const (
 	metaTaskID       = "background_task_id"
+	metaTaskType     = "background_task_type"
 	metaStatusDetail = "background_status_detail"
+	metaError        = "background_error"
 )
 
 // An Item is one of two kinds. A plan item is authored by the model and
@@ -30,6 +32,12 @@ func BackgroundTaskID(item *Item) string {
 	return metadataString(item, metaTaskID)
 }
 
+// BackgroundTaskType returns the kind of background task this item mirrors
+// ("bash" or "agent"), or "" for plan items and items recorded before the kind was.
+func BackgroundTaskType(item *Item) string {
+	return metadataString(item, metaTaskType)
+}
+
 // BackgroundStatusDetail returns how a worker item's background task ended —
 // "failed", "killed", "stopped", or StatusDetailInterrupted. Empty for items
 // that mirror no background task, and for those that ended normally.
@@ -37,13 +45,9 @@ func BackgroundStatusDetail(item *Item) string {
 	return metadataString(item, metaStatusDetail)
 }
 
-// WorkerRunning reports whether the background task behind this item is
-// executing right now. False for items that name no background task, and for
-// those the manager has no record of — a task it never knew or has forgotten
-// cannot be running.
-func WorkerRunning(item *Item) bool {
-	id := BackgroundTaskID(item)
-	return id != "" && task.Default().IsRunning(id)
+// BackgroundError returns the persisted terminal reason, including after restart.
+func BackgroundError(item *Item) string {
+	return metadataString(item, metaError)
 }
 
 // EndedAbnormally reports whether a worker item reached its terminal state by
@@ -75,16 +79,18 @@ func metadataString(item *Item, key string) string {
 // and a completion that arrives before its item exists is dropped for good —
 // CompleteWorker has nothing to find, and the item created afterwards names a
 // background task that already ended, so it sits in_progress for the whole session.
-func TrackWorker(svc Service, info task.TaskInfo) {
+func TrackWorker(svc *Store, info task.TaskInfo) {
 	if info.ID == "" {
 		return
 	}
 	metadata := map[string]any{
 		metaTaskID:       info.ID,
+		metaTaskType:     string(info.Type),
 		metaStatusDetail: string(task.StatusRunning),
+		metaError:        "",
 	}
 
-	if existing := svc.FindByMetadata(metaTaskID, info.ID); existing != nil {
+	if existing := svc.FindByBackgroundTaskID(info.ID); existing != nil {
 		_ = svc.Update(existing.ID,
 			WithSubject(workerSubject(info)),
 			WithDescription(info.Description),
@@ -103,8 +109,8 @@ func TrackWorker(svc Service, info task.TaskInfo) {
 }
 
 // CompleteWorker marks a tracker item as completed.
-func CompleteWorker(svc Service, info task.TaskInfo) {
-	item := svc.FindByMetadata(metaTaskID, info.ID)
+func CompleteWorker(svc *Store, info task.TaskInfo) {
+	item := svc.FindByBackgroundTaskID(info.ID)
 	if item == nil {
 		return
 	}
@@ -126,6 +132,7 @@ func CompleteWorker(svc Service, info task.TaskInfo) {
 		WithMetadata(map[string]any{
 			metaTaskID:       info.ID,
 			metaStatusDetail: statusDetail,
+			metaError:        info.Error,
 		}),
 	)
 }

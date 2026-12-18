@@ -51,6 +51,38 @@ func TestParseDir_LoadsParts(t *testing.T) {
 	}
 }
 
+func TestBundledSoftwareEngineerDecisionGuidance(t *testing.T) {
+	p, ok := parseDir(filepath.Join("..", "..", ".cube", "personas", "software-engineer"))
+	if !ok {
+		t.Fatal("bundled software-engineer persona did not load")
+	}
+	for _, tc := range []struct {
+		name string
+		body string
+		want []string
+	}{
+		{"behavior", p.Behavior, []string{
+			"Prioritize technical accuracy over agreement",
+			"Briefly explain factual errors and material concerns",
+			"Respect the user's explicit instructions and decisions",
+			"even when they differ from your recommendation",
+		}},
+		{"rules", p.Rules, []string{
+			"need explicit approval",
+			"don't extend it to unrelated actions",
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.Join(strings.Fields(tc.body), " ")
+			for _, want := range tc.want {
+				if !strings.Contains(body, want) {
+					t.Errorf("persona %s missing %q", tc.name, want)
+				}
+			}
+		})
+	}
+}
+
 func TestParseDir_ParsesAgentAllowList(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "p")
 	writeFile(t, filepath.Join(dir, "settings.json"),
@@ -103,10 +135,13 @@ func TestParseDir_ToleratesBrokenSettings(t *testing.T) {
 func TestParseDir_OverlayFields(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "overlay")
 	writeFile(t, filepath.Join(dir, "settings.json"),
-		`{"description":"o","disabledTools":{"WebSearch":true},"permissions":{"allow":["Bash(pytest:*)"]}}`)
+		`{"description":"o","disabledTools":{"WebSearch":true,"ReviewSkill":true},"permissions":{"allow":["Bash(pytest:*)"]},"selfLearn":{"strategy":"review reusable workflows"}}`)
 	p, ok := parseDir(dir)
-	if !ok {
-		t.Fatal("expected persona to load")
+	if !ok || p.Settings == nil {
+		t.Fatal("expected persona settings to load")
+	}
+	if p.Description != "o" || p.Settings.AutoSkill.Strategy != "review reusable workflows" || !p.Settings.DisabledTools["ReviewSkill"] {
+		t.Fatalf("persona metadata or legacy overlay did not load: %+v", p.Settings)
 	}
 	if !p.Settings.DisabledTools["WebSearch"] {
 		t.Errorf("overlay disabledTools not parsed: %+v", p.Settings.DisabledTools)
@@ -121,9 +156,9 @@ func TestRegistry_ProjectOverridesUser(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	writeFile(t, filepath.Join(home, ".san", "personas", "ml", "settings.json"),
+	writeFile(t, filepath.Join(home, ".cube", "personas", "ml", "settings.json"),
 		`{"description":"user-level ml"}`)
-	writeFile(t, filepath.Join(cwd, ".san", "personas", "ml", "settings.json"),
+	writeFile(t, filepath.Join(cwd, ".cube", "personas", "ml", "settings.json"),
 		`{"description":"project-level ml"}`)
 
 	r := NewRegistry(cwd)
@@ -142,7 +177,7 @@ func TestRegistry_ProjectOverridesUser(t *testing.T) {
 func TestRegistry_ListDefaultFirst(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	writeFile(t, filepath.Join(home, ".san", "personas", "zeta", "settings.json"), `{"description":"z"}`)
+	writeFile(t, filepath.Join(home, ".cube", "personas", "zeta", "settings.json"), `{"description":"z"}`)
 
 	r := NewRegistry("")
 	list := r.List()
@@ -157,7 +192,7 @@ func TestRegistry_ListDefaultFirst(t *testing.T) {
 func TestRegistry_LoadDirSkipsDefaultName(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	writeFile(t, filepath.Join(home, ".san", "personas", "default", "settings.json"), `{"description":"reserved"}`)
+	writeFile(t, filepath.Join(home, ".cube", "personas", "default", "settings.json"), `{"description":"reserved"}`)
 
 	r := NewRegistry("")
 	got, _ := r.Get("default")
@@ -198,9 +233,9 @@ func TestIsPersonaFile(t *testing.T) {
 	t.Setenv("HOME", home)
 
 	inside := []string{
-		filepath.Join(home, ".san", "personas", "ml", "system", "identity.md"),
-		filepath.Join(cwd, ".san", "personas", "go", "settings.json"),
-		filepath.Join(cwd, ".san", "personas", "go", "skills", "x", "SKILL.md"),
+		filepath.Join(home, ".cube", "personas", "ml", "system", "identity.md"),
+		filepath.Join(cwd, ".cube", "personas", "go", "settings.json"),
+		filepath.Join(cwd, ".cube", "personas", "go", "skills", "x", "SKILL.md"),
 	}
 	for _, p := range inside {
 		if !IsPersonaFile(cwd, p) {
@@ -209,7 +244,7 @@ func TestIsPersonaFile(t *testing.T) {
 	}
 
 	outside := []string{
-		filepath.Join(home, ".san", "identities", "ml.md"),    // identities are no longer loaded
+		filepath.Join(home, ".cube", "identities", "ml.md"),   // identities are no longer loaded
 		filepath.Join(cwd, "personas", "go", "settings.json"), // not under .san
 		"",
 	}
@@ -224,7 +259,7 @@ func TestRegistry_Validate(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 
-	writeFile(t, filepath.Join(home, ".san", "personas", "ml", "settings.json"), `{"description":"ml"}`)
+	writeFile(t, filepath.Join(home, ".cube", "personas", "ml", "settings.json"), `{"description":"ml"}`)
 
 	r := NewRegistry("")
 

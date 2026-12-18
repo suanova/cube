@@ -1,9 +1,27 @@
 package setting
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"testing"
 )
+
+func TestWorkingDirectoryRejectsSymlinkParentTraversal(t *testing.T) {
+	cwd, outside := t.TempDir(), t.TempDir()
+	inner := filepath.Join(outside, "inner")
+	if err := os.Mkdir(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(cwd, "link")
+	if err := os.Symlink(inner, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	path := link + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "new-file"
+	if isInWorkingDirectory(path, []string{cwd}) {
+		t.Fatal("symlink traversal outside cwd was permitted")
+	}
+}
 
 func Test_isInWorkingDirectory(t *testing.T) {
 	tests := []struct {
@@ -103,4 +121,27 @@ func TestIsSubpath(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWithinDirectoryRejectsSymlinkOut(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	if !WithinDirectory(filepath.Join(dir, "MEMORY.md"), dir) {
+		t.Fatal("plain file inside dir rejected")
+	}
+	if WithinDirectory(filepath.Join(link, "MEMORY.md"), dir) {
+		t.Fatal("symlink pointing outside dir was accepted")
+	}
+	if WithinDirectory(filepath.Join(dir, "x"), "") {
+		t.Fatal("empty dir must reject")
+	}
+}
+
+// WithinDirectory reports whether filePath lies inside dir, by both its
+// literal and its symlink-resolved form.
+func WithinDirectory(filePath, dir string) bool {
+	return dir != "" && isInWorkingDirectory(filePath, []string{dir})
 }

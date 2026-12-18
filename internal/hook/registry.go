@@ -15,13 +15,25 @@ type matchedHook struct {
 	Func    *FunctionHook
 }
 
-func (e *Engine) getMatchingHooks(event EventType, input *HookInput) []matchedHook {
-	e.populateInputFields(input, event)
+func (e *Engine) getMatchingHooks(event EventType, input *HookInput, snapshots ...*completionSnapshot) []matchedHook {
+	var settings *setting.Data
+	if len(snapshots) > 0 && snapshots[0] != nil {
+		s := snapshots[0]
+		input.SessionID, input.TranscriptPath, input.Cwd = s.sessionID, s.transcript, s.cwd
+		input.HookEventName = string(event)
+		switch event {
+		case SessionStart, SessionEnd, Notification, SubagentStart, PreCompact:
+		default:
+			input.PermissionMode = s.permission
+		}
+		settings = s.settings
+	} else {
+		e.populateInputFields(input, event)
+		e.mu.RLock()
+		settings = e.settings
+		e.mu.RUnlock()
+	}
 	matchValue := getMatchValue(event, *input)
-
-	e.mu.RLock()
-	settings := e.settings
-	e.mu.RUnlock()
 
 	var matched []matchedHook
 	for _, source := range e.store.CollectHooks(event, settings) {
@@ -39,7 +51,7 @@ func (e *Engine) getMatchingHooks(event EventType, input *HookInput) []matchedHo
 				Command: &cmdCopy,
 				Source:  source.Source,
 			}
-			if !e.shouldRunHook(hook) {
+			if !e.claimHookRun(hook) {
 				continue
 			}
 			matched = append(matched, hook)
@@ -57,7 +69,7 @@ func (e *Engine) getMatchingHooks(event EventType, input *HookInput) []matchedHo
 				Func:    &fnCopy,
 				Source:  source.Source,
 			}
-			if !e.shouldRunHook(hook) {
+			if !e.claimHookRun(hook) {
 				continue
 			}
 			matched = append(matched, hook)
@@ -103,13 +115,13 @@ func (e *Engine) matchesIfCondition(cmd setting.HookCmd, input HookInput) bool {
 	}
 }
 
-func (e *Engine) shouldRunHook(hook matchedHook) bool {
+func (e *Engine) claimHookRun(hook matchedHook) bool {
 	if !hookRunsOnce(hook) {
 		return true
 	}
 
 	key := fmt.Sprintf("%s|%s|%s|%s|%s", hook.Event, hook.Source, hook.Matcher, matchedHookType(hook), matchedHookIdentity(hook))
-	return e.store.CheckOnce(key)
+	return e.store.claimOnce(key)
 }
 
 func hookRunsOnce(hook matchedHook) bool {

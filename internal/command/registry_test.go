@@ -3,8 +3,43 @@ package command
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestCustomPaletteNamesResolveToAdvertisedCommand(t *testing.T) {
+	r := &Registry{cachedCustomCommands: []CustomCommand{
+		{Name: "review", Namespace: "ci", Description: "plugin review"},
+		{Name: "review", Description: "project review"},
+	}}
+	matches := r.Matching("/review")
+	if len(matches) != 2 {
+		t.Fatalf("matches = %+v", matches)
+	}
+	for _, entry := range matches {
+		name, _, _ := ParseCommand("/" + entry.Name)
+		got, ok := r.LookupPromptCommand(name)
+		if !ok || got.FullName() != entry.Name {
+			t.Errorf("dispatch /%s = %+v", entry.Name, got)
+		}
+		if info, ok := r.Get(name); !ok || info != entry {
+			t.Errorf("metadata /%s = %+v", entry.Name, info)
+		}
+	}
+	r.cachedCustomCommands = r.cachedCustomCommands[:1]
+	if got, ok := r.LookupPromptCommand("review"); !ok || got.FullName() != "ci:review" {
+		t.Fatal("lost short alias")
+	}
+}
+
+func TestFuzzyMatchCharacters(t *testing.T) {
+	if fuzzyMatch("crème-Ω", "é") {
+		t.Error("matched an absent character")
+	}
+	if !fuzzyMatch("résumé", "éé") {
+		t.Error("missed an ordered character match")
+	}
+}
 
 // saveAndRestore saves current singleton state and restores it on cleanup.
 func saveAndRestore(t *testing.T) {
@@ -58,7 +93,7 @@ func TestGetMatchingCommands_IncludesDynamicProviders(t *testing.T) {
 		}
 	}))
 
-	matches := Default().GetMatching("sea")
+	matches := Default().Matching("sea")
 	if len(matches) != 1 {
 		t.Fatalf("expected 1 matching dynamic command, got %d", len(matches))
 	}
@@ -91,7 +126,7 @@ func TestLoadCustomCommandFile_WithFrontmatter(t *testing.T) {
 	if pc.FullName() != "myplug:deploy" {
 		t.Errorf("fullName = %q, want %q", pc.FullName(), "myplug:deploy")
 	}
-	inst := pc.GetInstructions()
+	inst := pc.Instructions()
 	if inst != "Run the deploy pipeline." {
 		t.Errorf("instructions = %q, want %q", inst, "Run the deploy pipeline.")
 	}
@@ -161,7 +196,7 @@ func setupPluginCommandPaths(t *testing.T) (string, func() []PluginCommandPath) 
 	return tmpDir, provider
 }
 
-func TestIsCustomCommand_MatchesCustomCommands(t *testing.T) {
+func TestLookupPromptCommand_MatchesCustomCommands(t *testing.T) {
 	saveAndRestore(t)
 
 	_, provider := setupPluginCommandPaths(t)
@@ -169,9 +204,9 @@ func TestIsCustomCommand_MatchesCustomCommands(t *testing.T) {
 
 	svc := Default()
 
-	pc, ok := svc.IsCustomCommand("myplugin:greet")
+	pc, ok := svc.LookupPromptCommand("myplugin:greet")
 	if !ok {
-		cmds := svc.GetCustomCommands()
+		cmds := svc.CustomCommands()
 		t.Logf("available plugin commands: %+v", cmds)
 		t.Fatal("expected myplugin:greet to be found as plugin command")
 	}
@@ -179,12 +214,12 @@ func TestIsCustomCommand_MatchesCustomCommands(t *testing.T) {
 		t.Errorf("description = %q, want %q", pc.Description, "Say hello")
 	}
 
-	_, ok = svc.IsCustomCommand("greet")
+	_, ok = svc.LookupPromptCommand("greet")
 	if !ok {
 		t.Fatal("expected short name 'greet' to match plugin command")
 	}
 
-	_, ok = svc.IsCustomCommand("nonexistent")
+	_, ok = svc.LookupPromptCommand("nonexistent")
 	if ok {
 		t.Fatal("nonexistent command should not match")
 	}
@@ -196,7 +231,7 @@ func TestGetMatchingCommands_IncludesCustomCommands(t *testing.T) {
 	_, provider := setupPluginCommandPaths(t)
 	initTestService(t, "", withPluginCommandPaths(provider))
 
-	matches := Default().GetMatching("gre")
+	matches := Default().Matching("gre")
 	found := false
 	for _, m := range matches {
 		if m.Name == "myplugin:greet" {
@@ -316,7 +351,7 @@ func TestUserCommandWithoutNamespace(t *testing.T) {
 	}
 }
 
-func TestIsCustomCommand_MatchesUserAndProjectCommands(t *testing.T) {
+func TestLookupPromptCommand_MatchesUserAndProjectCommands(t *testing.T) {
 	saveAndRestore(t)
 
 	root := t.TempDir()
@@ -337,7 +372,7 @@ func TestIsCustomCommand_MatchesUserAndProjectCommands(t *testing.T) {
 	t.Cleanup(func() { os.Setenv("HOME", origHome) })
 
 	svc := Default()
-	pc, ok := svc.IsCustomCommand("format")
+	pc, ok := svc.LookupPromptCommand("format")
 	if !ok {
 		t.Fatal("expected project-level 'format' command to be found")
 	}
@@ -360,11 +395,27 @@ func TestPluginCommandScope(t *testing.T) {
 	t.Cleanup(func() { os.Setenv("HOME", origHome) })
 
 	svc := Default()
-	pc, ok := svc.IsCustomCommand("myplugin:greet")
+	pc, ok := svc.LookupPromptCommand("myplugin:greet")
 	if !ok {
 		t.Fatal("expected plugin command to be found")
 	}
 	if pc.Scope != scopeProjectPlugin {
 		t.Errorf("scope = %d, want %d (scopeProjectPlugin for IsProject=true)", pc.Scope, scopeProjectPlugin)
+	}
+}
+
+func TestMatchingRanksPrefixBeforeSubsequence(t *testing.T) {
+	r := &Registry{cachedCustomCommands: []CustomCommand{
+		{Name: "release"}, {Name: "settings"}, {Name: "search"}, {Name: "greet", Namespace: "se"},
+	}}
+	var got []string
+	for _, info := range r.Matching("/se") {
+		if info.Name == "release" || info.Name == "settings" || info.Name == "search" || info.Name == "se:greet" {
+			got = append(got, info.Name)
+		}
+	}
+	want := []string{"se:greet", "search", "settings", "release"}
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("Matching(/se) order = %v, want %v", got, want)
 	}
 }

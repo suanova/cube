@@ -3,14 +3,20 @@ package task
 import (
 	"bytes"
 	"context"
-	"errors"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/genai-io/san/internal/core"
 )
 
 // AgentTask represents a background agent task
 // It implements the BackgroundTask interface
 type AgentTask struct {
+	parentTaskID    string // scheduler that launched this task; fixed before registration
+	scheduler       bool   // coordinates child agent tasks instead of running a turn
+	parentSessionID string // fixed before registration
+
 	ID          string     // Unique task ID
 	AgentName   string     // Exact optional agent name
 	Description string     // Brief description of the task
@@ -26,29 +32,56 @@ type AgentTask struct {
 	ctx    context.Context    // Task context
 	cancel context.CancelFunc // Cancel function
 
-	mu       sync.RWMutex  // Protects mutable fields
-	output   bytes.Buffer  // Collected output from the agent
-	done     chan struct{} // Closed when task completes
-	doneOnce sync.Once     // Guards done channel close
+	mu               sync.RWMutex // Protects mutable fields
+	sourceMessageSeq uint64
+	attempt          int
+	attempts         []AttemptInfo
+	attemptStart     time.Time
+	inspectionFile   string // Native transcript fallback; never receives task-log records.
+	finishing        bool
+	starting         bool
+	startCancel      context.CancelFunc // Pending attempt's cancel, so Stop can abort setup.
+	stopRequested    bool
+	foreground       bool
+	attemptOutput    bytes.Buffer
+	result           string // Full final answer for the current attempt; independent of bounded output.
+	resultDisplayed  bool   // The answer already rendered through its native main turn.
+	launchState      any
+	permissionMode   string           // Effective mode resolved before the worker starts.
+	activity         []string         // Bounded recent meaningful progress for native presentation.
+	progress         string           // Latest non-metadata activity for the live tracker.
+	outputErr        string           // First output-log failure; a nonempty path alone is not proof of durability.
+	liveView         string           // Current structured progress, if the caller supplies one.
+	liveRender       func(int) string // Optional width-aware live renderer.
+	done             chan struct{}    // Closed when task completes
+
+	lifecyclePending    []TaskInfo
+	lifecyclePublishing bool
 }
 
 // Verify AgentTask implements BackgroundTask
 var _ BackgroundTask = (*AgentTask)(nil)
 
-// NewAgentTask creates a new agent task
-func NewAgentTask(id, agentName, description string, ctx context.Context, cancel context.CancelFunc) *AgentTask {
+// NewAgentTask creates a new agent task; outputPath "" keeps output in memory.
+func NewAgentTask(id, agentName, description string, ctx context.Context, cancel context.CancelFunc, outputPath string) *AgentTask {
+	outputFile, outputErr := initOutputFile(outputPath)
 	task := &AgentTask{
-		ID:          id,
-		AgentName:   agentName,
-		Description: description,
-		Status:      StatusRunning,
-		StartTime:   time.Now(),
-		OutputFile:  initOutputFile(id),
-		ctx:         ctx,
-		cancel:      cancel,
-		done:        make(chan struct{}),
+		attempt:      1,
+		attemptStart: time.Now(),
+		ID:           id,
+		AgentName:    agentName,
+		Description:  description,
+		Status:       StatusRunning,
+		StartTime:    time.Now(),
+		OutputFile:   outputFile,
+		ctx:          ctx,
+		cancel:       cancel,
+		done:         make(chan struct{}),
 	}
-	appendOutputFile(task.OutputFile, outputRecord{
+	if outputErr != nil {
+		task.outputErr = outputErr.Error()
+	}
+	task.recordOutput(task.OutputFile, outputRecord{
 		Event:       "task.started",
 		TaskType:    string(TaskTypeAgent),
 		Description: description,
@@ -57,6 +90,23 @@ func NewAgentTask(id, agentName, description string, ctx context.Context, cancel
 		},
 	})
 	return task
+}
+
+// MarkScheduler identifies a task that schedules child agent tasks, such as a
+// Flow run. Mark before registration so lifecycle observers see it.
+func (t *AgentTask) MarkScheduler() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.scheduler = true
+}
+
+// SetSourceMessageSeq retains evidence only for the selected execution.
+func (t *AgentTask) SetSourceMessageSeq(attempt int, seq uint64) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if attempt == t.attempt {
+		t.sourceMessageSeq = seq
+	}
 }
 
 // SetIdentity stores stable agent identity metadata for continuation.
@@ -75,7 +125,7 @@ func (t *AgentTask) SetIdentity(agentName, sessionID string) {
 	t.mu.Unlock()
 
 	if changed {
-		appendOutputFile(outputFile, outputRecord{
+		t.recordOutput(outputFile, outputRecord{
 			Event: "agent.identity",
 			Metadata: map[string]any{
 				"agent_name": agentName,
@@ -83,6 +133,18 @@ func (t *AgentTask) SetIdentity(agentName, sessionID string) {
 			},
 		})
 	}
+}
+
+// SetPermissionMode records the already-resolved policy before execution starts.
+func (t *AgentTask) SetPermissionMode(mode string) {
+	t.mu.Lock()
+	t.permissionMode = mode
+	outputFile := t.OutputFile
+	t.mu.Unlock()
+	t.recordOutput(outputFile, outputRecord{
+		Event:    "agent.permissions",
+		Metadata: map[string]any{"mode": mode},
+	})
 }
 
 // SetOutputFile stores the stable transcript/output path for later inspection.
@@ -98,7 +160,7 @@ func (t *AgentTask) SetOutputFile(path string) {
 func (t *AgentTask) GetOutputFile() string {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.OutputFile
+	return t.inspectionPathLocked()
 }
 
 // GetID returns the unique task identifier
@@ -116,80 +178,210 @@ func (t *AgentTask) GetDescription() string {
 	return t.Description
 }
 
+// SetResult retains the full final answer in TaskInfo.Result and replaces the
+// bounded output with its UTF-8-safe head. The append-only log still records the
+// full answer and all prior output records.
+func (t *AgentTask) SetResult(result string) {
+	t.mu.Lock()
+	t.result = result
+	t.resultDisplayed = false
+	t.attemptOutput.Reset()
+	t.attemptOutput.WriteString(core.UTF8Prefix(result, maxOutputBufferSize))
+	outputFile := t.OutputFile
+	t.mu.Unlock()
+	t.recordOutput(outputFile, outputRecord{Event: "task.output", Content: result})
+}
+
+// MarkResultDisplayed avoids repeating a result already shown by a native turn.
+func (t *AgentTask) MarkResultDisplayed() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.resultDisplayed = true
+}
+
 // AppendOutput appends data to the output buffer
 func (t *AgentTask) AppendOutput(data []byte) {
 	t.mu.Lock()
-	appendCapped(&t.output, data)
+	appendCapped(&t.attemptOutput, data)
 	outputFile := t.OutputFile
 	t.mu.Unlock()
 
-	appendOutputFile(outputFile, outputRecord{
+	t.recordOutput(outputFile, outputRecord{
 		Event:   "task.output",
 		Content: string(data),
 	})
 }
 
+// Activity is a compact display snapshot, not a replacement for the task log.
+const (
+	maxActivityEntries    = 12
+	maxActivityEntryBytes = 4096
+)
+
 // AppendProgress appends a progress message
 func (t *AgentTask) AppendProgress(msg string) {
+	msg = strings.TrimSpace(msg)
 	t.mu.Lock()
+	if msg != "" && !strings.HasPrefix(msg, "Model: ") && !strings.HasPrefix(msg, "Mode: ") && !strings.HasPrefix(msg, "Usage: ") {
+		// The tracker needs the latest action, not a token line that replaces it.
+		// Tool descriptions are already bounded by the executor.
+		t.progress = msg
+		// Clone even short substrings so history cannot retain a large input.
+		entry := strings.Clone(core.UTF8Prefix(msg, maxActivityEntryBytes))
+		if len(t.activity) == maxActivityEntries {
+			copy(t.activity, t.activity[1:])
+			t.activity[len(t.activity)-1] = entry
+		} else {
+			t.activity = append(t.activity, entry)
+		}
+	}
 	outputFile := t.OutputFile
 	t.mu.Unlock()
 
-	appendOutputFile(outputFile, outputRecord{
+	t.recordOutput(outputFile, outputRecord{
 		Event:   "task.progress",
 		Content: msg,
 	})
+}
+
+func (t *AgentTask) recordOutput(path string, record outputRecord) {
+	if err := appendOutputFile(path, record); err != nil {
+		t.mu.Lock()
+		if t.outputErr == "" {
+			t.outputErr = err.Error()
+		}
+		t.mu.Unlock()
+	}
+}
+
+// SetLiveView replaces the task's compact, in-memory progress display.
+// The task log still records individual progress events for later inspection.
+func (t *AgentTask) SetLiveView(view string) {
+	t.mu.Lock()
+	t.liveView = view
+	t.mu.Unlock()
+}
+
+// SetLiveViewRenderer lets a structured task reflow its live view when the
+// terminal width changes. The caller owns synchronization of renderer state.
+func (t *AgentTask) SetLiveViewRenderer(render func(int) string) {
+	t.mu.Lock()
+	t.liveRender = render
+	t.mu.Unlock()
+}
+
+// RenderLiveView returns a width-aware view when supplied, otherwise the last
+// snapshot. It never calls the renderer while holding the task lock.
+func (t *AgentTask) RenderLiveView(width int) string {
+	t.mu.RLock()
+	render, snapshot := t.liveRender, t.liveView
+	t.mu.RUnlock()
+	if render != nil {
+		return render(width)
+	}
+	return snapshot
 }
 
 // GetOutput returns the current output
 func (t *AgentTask) GetOutput() string {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return t.output.String()
+	return t.attemptOutput.String()
 }
 
 // Complete marks the task as completed and notifies subscribers.
 // A context.Canceled error records the task as stopped (deliberate cancel),
 // any other error as failed. It is idempotent — a second call is a no-op.
 func (t *AgentTask) Complete(err error) {
-	switch {
-	case err == nil:
-		t.finalize(StatusCompleted, "")
-	case errors.Is(err, context.Canceled):
-		t.finalize(StatusStopped, "stopped before completion")
-	default:
-		t.finalize(StatusFailed, err.Error())
-	}
+	t.CompleteAttempt(0, err)
 }
 
-// markKilled marks the task as killed (internal use).
-func (t *AgentTask) markKilled() { t.finalize(StatusKilled, "") }
-
-// finalize is AgentTask's single terminal transition; see BashTask.finalize for
-// the invariant it enforces and why.
-func (t *AgentTask) finalize(status TaskStatus, errText string) {
+func (t *AgentTask) finalizeAttempt(generation int, status TaskStatus, errText string) {
 	t.mu.Lock()
-	if t.Status != StatusRunning {
+	if t.Status != StatusRunning || (generation != 0 && generation != t.attempt) {
 		t.mu.Unlock()
 		return
+	}
+	generation = t.attempt
+	if t.stopRequested && status != StatusKilled {
+		status, errText = StatusStopped, "stopped before completion"
 	}
 	t.Status = status
 	t.Error = errText
 	t.EndTime = time.Now()
+	t.attempts = append(t.attempts, AttemptInfo{Attempt: t.attempt, Status: status, StartTime: t.attemptStart, EndTime: t.EndTime, Error: errText, Output: t.attemptOutput.String()})
+	// Retain every attempt's metadata, but bound aggregate snapshot output.
+	remaining := maxOutputBufferSize
+	for i := len(t.attempts) - 1; i >= 0; i-- {
+		output := t.attempts[i].Output
+		if len(output) > remaining {
+			output = strings.Clone(output[len(output)-remaining:])
+		}
+		t.attempts[i].Output = output
+		remaining -= len(output)
+	}
+	// Completed tasks keep policy/history, not the execution context and its callbacks.
+	retired, cancelRetired := context.WithCancel(context.Background())
+	cancelRetired()
+	t.ctx, t.cancel = retired, nil
+	done := t.done
+	t.finishing = true
 	outputFile := t.OutputFile
 	t.mu.Unlock()
 
-	// File I/O and done channel outside lock
-	appendOutputFile(outputFile, outputRecord{
+	// File I/O stays outside the task lock.
+	t.recordOutput(outputFile, outputRecord{
 		Event:  "task.completed",
 		Status: string(status),
 		Metadata: map[string]any{
-			"error": errText,
+			"attempt": generation,
+			"error":   errText,
 		},
 	})
 
-	t.doneOnce.Do(func() { close(t.done) })
-	notifyTaskCompleted(t.GetStatus())
+	// Finish retirement before exposing completion to lifecycle observers.
+	t.mu.Lock()
+	t.finishing = false
+	close(done)
+	publish := false
+	if !t.foreground {
+		publish = t.queueLifecycleLocked()
+	}
+	t.mu.Unlock()
+	if publish {
+		t.publishLifecycle()
+	}
+}
+
+// queueLifecycleLocked snapshots transitions in order, including transitions
+// started reentrantly by an observer. Only one caller drains the queue.
+func (t *AgentTask) queueLifecycleLocked() bool {
+	t.lifecyclePending = append(t.lifecyclePending, t.statusLocked())
+	if t.lifecyclePublishing {
+		return false
+	}
+	t.lifecyclePublishing = true
+	return true
+}
+
+func (t *AgentTask) publishLifecycle() {
+	for {
+		t.mu.Lock()
+		if len(t.lifecyclePending) == 0 {
+			t.lifecyclePublishing = false
+			t.mu.Unlock()
+			return
+		}
+		info := t.lifecyclePending[0]
+		t.lifecyclePending[0] = TaskInfo{}
+		t.lifecyclePending = t.lifecyclePending[1:]
+		t.mu.Unlock()
+		if info.Status == StatusRunning {
+			notifyTaskCreated(info)
+		} else {
+			notifyTaskCompleted(info)
+		}
+	}
 }
 
 // IsRunning returns true if the task is still running
@@ -202,8 +394,11 @@ func (t *AgentTask) IsRunning() bool {
 // WaitForCompletion waits until the task completes or timeout.
 // Returns true if completed, false if timeout.
 func (t *AgentTask) WaitForCompletion(timeout time.Duration) bool {
+	t.mu.RLock()
+	done := t.done
+	t.mu.RUnlock()
 	select {
-	case <-t.done:
+	case <-done:
 		return true
 	case <-time.After(timeout):
 		return false
@@ -212,40 +407,54 @@ func (t *AgentTask) WaitForCompletion(timeout time.Duration) bool {
 
 // Stop gracefully stops the task by canceling the context
 func (t *AgentTask) Stop() error {
-	if t.cancel != nil {
-		t.cancel()
-	}
-	return nil
+	return t.StopAttempt(t.GetStatus().Attempt)
 }
 
 // Kill forcefully terminates the task
 func (t *AgentTask) Kill() error {
-	if t.cancel != nil {
-		t.cancel()
+	info := t.GetStatus()
+	if info.Status != StatusRunning {
+		return nil
 	}
-	t.markKilled()
-	return nil
+	return t.KillAttempt(info.Attempt)
 }
 
 // GetStatus returns the current task status info
 func (t *AgentTask) GetStatus() TaskInfo {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	return t.statusLocked()
+}
 
+func (t *AgentTask) statusLocked() TaskInfo {
 	return TaskInfo{
-		ID:             t.ID,
-		Type:           TaskTypeAgent,
-		Description:    t.Description,
-		Status:         t.Status,
-		StartTime:      t.StartTime,
-		EndTime:        t.EndTime,
-		Error:          t.Error,
-		Output:         t.output.String(),
-		OutputFile:     t.OutputFile,
-		AgentName:      t.AgentName,
-		AgentSessionID: t.SessionID,
-		StepCount:      t.StepCount,
-		TokenUsage:     t.TokenUsage,
+		Attempt:         t.attempt,
+		Attempts:        append([]AttemptInfo(nil), t.attempts...),
+		ParentTaskID:    t.parentTaskID,
+		Scheduler:       t.scheduler,
+		ParentSessionID: t.parentSessionID,
+
+		ID:               t.ID,
+		Type:             TaskTypeAgent,
+		Description:      t.Description,
+		Status:           t.Status,
+		StartTime:        t.StartTime,
+		EndTime:          t.EndTime,
+		Error:            t.Error,
+		Output:           t.attemptOutput.String(),
+		Result:           t.result,
+		ResultDisplayed:  t.resultDisplayed,
+		OutputFile:       t.inspectionPathLocked(),
+		OutputError:      t.outputErr,
+		Progress:         t.progress,
+		Activity:         append([]string(nil), t.activity...),
+		AgentName:        t.AgentName,
+		PermissionMode:   t.permissionMode,
+		SourceMessageSeq: t.sourceMessageSeq,
+		AgentSessionID:   t.SessionID,
+		StepCount:        t.StepCount,
+		TokenUsage:       t.TokenUsage,
+		LiveView:         t.liveView,
 	}
 }
 
@@ -259,5 +468,7 @@ func (t *AgentTask) UpdateProgress(roundCount, tokenUsage int) {
 
 // GetContext returns the task's context
 func (t *AgentTask) GetContext() context.Context {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
 	return t.ctx
 }

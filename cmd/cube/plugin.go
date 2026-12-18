@@ -23,11 +23,11 @@ Plugins bundle multiple components:
   - LSP Servers: Language Server Protocol servers
 
 Configuration files:
-  ~/.cube/plugins/                 User-level plugins
-  ./.cube/plugins/                 Project-level plugins
-  ./.cube/plugins-local/           Local plugins (git-ignored)
-  ~/.cube/settings.json            Enabled plugins (user)
-  ./.cube/settings.json            Enabled plugins (project)`,
+  ~/.cube/plugins/                  User-level plugins
+  ./.cube/plugins/                  Project-level plugins
+  ./.cube/plugins-local/            Local plugins (git-ignored)
+  ~/.cube/settings.json             Enabled plugins (user)
+  ./.cube/settings.json             Enabled plugins (project)`,
 }
 
 var pluginScope string
@@ -79,7 +79,7 @@ var pluginListCmd = &cobra.Command{
 		if len(plugins) == 0 {
 			fmt.Println("No plugins installed.")
 			fmt.Println("\nInstall a plugin with:")
-			fmt.Println("  san plugin install <plugin>@<marketplace>")
+			fmt.Println("  cube plugin install <plugin>@<marketplace>")
 			return nil
 		}
 
@@ -147,8 +147,8 @@ var pluginInstallCmd = &cobra.Command{
 	Long: `Install a plugin from a marketplace.
 
 Examples:
-  san plugin install git@my-plugins
-  san plugin install deployment-tools@enterprise-plugins --scope project`,
+  cube plugin install git@my-plugins
+  cube plugin install deployment-tools@enterprise-plugins --scope project`,
 	Args: cobra.ExactArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		ctx := context.Background()

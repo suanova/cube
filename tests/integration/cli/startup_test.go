@@ -11,9 +11,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
+
+	"github.com/genai-io/san/tests/integration/testutil"
 
 	"github.com/genai-io/san/internal/core"
+	"github.com/genai-io/sdk-go/pkg/ai"
+
 	session "github.com/genai-io/san/internal/session"
 )
 
@@ -23,6 +26,8 @@ func buildBinary(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "cube-test")
 	cmd := exec.Command("go", "build", "-o", bin, "./cmd/cube")
+	// Match the release/CI prebuild, even when the parent coverage test enables CGO.
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	cmd.Dir = projectRoot(t)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -96,6 +101,10 @@ func TestVersionCommand(t *testing.T) {
 func TestVersionCommandJSON(t *testing.T) {
 	bin := buildBinary(t)
 
+	if out, err := exec.Command(bin, "version", "json").Output(); err == nil || len(out) != 0 {
+		t.Errorf("version json: expected an argument error without stdout, got %q (%v)", out, err)
+	}
+
 	cmd := exec.Command(bin, "version", "--json")
 	out, err := cmd.Output()
 	if err != nil {
@@ -133,7 +142,7 @@ func TestHelpCommand(t *testing.T) {
 	}
 
 	output := string(out)
-	for _, expected := range []string{"-p", "--continue", "--resume", "cube -r <session-id>", "--plugin-dir", "--persona", "version"} {
+	for _, expected := range []string{"-p", `| cube -p ""`, "Ctrl+T       Cycle thinking effort", "Alt+T        Toggle task list display", "--continue", "--resume", "cube -r <session-id>", "--plugin-dir", "--persona", "version"} {
 		if !strings.Contains(output, expected) {
 			t.Errorf("help output missing %q\nfull output:\n%s", expected, output)
 		}
@@ -177,103 +186,62 @@ func TestNonInteractivePrintMode(t *testing.T) {
 	if !strings.Contains(strings.ToLower(output), "provider") {
 		t.Errorf("-p error output should mention 'provider', got: %q", output)
 	}
+
+	for _, stdin := range []string{"", " \t\n"} {
+		cmd := exec.CommandContext(t.Context(), bin, "-p", "")
+		cmd.Env, cmd.Stdin = env, strings.NewReader(stdin)
+		out, err := cmd.CombinedOutput()
+		if err == nil || !strings.Contains(string(out), "--print requires a prompt") {
+			t.Errorf("empty print input %q: got %q (%v)", stdin, out, err)
+		}
+	}
 }
 
 // TestSessionFork_IsIndependent verifies that forking a session creates a new,
 // independent session: the fork contains the same conversation history as the
 // source, but saving to the fork does not modify the original.
 func TestSessionFork_IsIndependent(t *testing.T) {
-	dir := t.TempDir()
-	store, err := session.NewStoreWithDir(dir)
+	store := testutil.OpenSessionStore(t, t.TempDir())
+	messages := []ai.Message{{ID: "u1", Role: ai.RoleUser, Content: ai.TextContent("original message")}, {ID: "a1", Role: ai.RoleAssistant, Content: ai.TextContent("original reply")}}
+	if err := testutil.ImportSession(store, session.CreateOptions{ID: "source-session", Config: &session.EventConfig{Provider: new("fake"), Model: new("fake-model")}}, messages); err != nil {
+		t.Fatal(err)
+	}
+	fork, err := store.Fork(t.Context(), "source-session", session.ForkOptions{})
 	if err != nil {
-		t.Fatalf("NewStoreWithDir: %v", err)
+		t.Fatal(err)
 	}
-
-	// 1. Create and save the original session.
-	original := &session.Snapshot{
-		Metadata: session.SessionMetadata{
-			ID:       "source-session",
-			Title:    "Source",
-			Provider: "fake",
-			Model:    "fake-model",
-			Cwd:      dir,
-		},
-		Messages: []core.Message{
-			{ID: "u1", Role: core.RoleUser, Content: "original message"},
-			{ID: "a1", Role: core.RoleAssistant, Content: "original reply"},
-		},
+	defer fork.Close()
+	forked := fork.Snapshot()
+	if fork.ID() == "source-session" || len(forked.Messages()) != len(messages) || forked.Messages()[0].Text() != "original message" {
+		t.Fatalf("fork=%+v", forked)
 	}
-	if err := store.Save(original); err != nil {
-		t.Fatalf("Save(original): %v", err)
+	if forked.Identity().Fork == nil || forked.Identity().Fork.Session != "source-session" || forked.Identity().Parent != nil {
+		t.Fatal("fork and child identity conflated")
 	}
-
-	// 2. Fork the session.
-	forked, err := store.Fork("source-session")
+	if err := testutil.AppendMessages(fork, []ai.Message{core.UserMessage("fork-only message", nil)}); err != nil {
+		t.Fatal(err)
+	}
+	source, err := store.Read(t.Context(), "source-session")
 	if err != nil {
-		t.Fatalf("Fork(): %v", err)
+		t.Fatal(err)
 	}
-
-	// The fork must have a different ID.
-	if forked.Metadata.ID == "source-session" {
-		t.Fatal("forked session must have a different ID than the source")
-	}
-
-	// The fork must have the same conversation history as the source.
-	if len(forked.Messages) != len(original.Messages) {
-		t.Fatalf("fork should have %d entries, got %d", len(original.Messages), len(forked.Messages))
-	}
-	if forked.Messages[0].Content != "original message" {
-		t.Errorf("fork message[0] text mismatch")
-	}
-
-	// The fork must reference the source via ParentSessionID.
-	if forked.Metadata.ParentSessionID != "source-session" {
-		t.Errorf("fork ParentSessionID = %q, want %q", forked.Metadata.ParentSessionID, "source-session")
-	}
-
-	// 3. Append a new entry to the fork and save it.
-	forked.Messages = append(forked.Messages, core.Message{
-		ID:      "u2",
-		Role:    core.RoleUser,
-		Content: "fork-only message",
-	})
-	if err := store.Save(forked); err != nil {
-		t.Fatalf("Save(forked): %v", err)
-	}
-
-	// 4. Reload the original and confirm it is unchanged.
-	time.Sleep(10 * time.Millisecond) // ensure timestamps differ
-	reloaded, err := store.Load("source-session")
+	reloaded, err := store.Read(t.Context(), fork.ID())
 	if err != nil {
-		t.Fatalf("Load(source-session): %v", err)
+		t.Fatal(err)
 	}
-	if len(reloaded.Messages) != 2 {
-		t.Errorf("original should still have 2 entries, got %d", len(reloaded.Messages))
+	if len(source.Messages()) != 2 || len(reloaded.Messages()) != 3 {
+		t.Fatal("fork writes changed source")
 	}
-
-	// 5. Reload the fork and confirm it has the extra entry.
-	reloadedFork, err := store.Load(forked.Metadata.ID)
+	page, err := store.List(t.Context(), session.ListQuery{})
 	if err != nil {
-		t.Fatalf("Load(forked): %v", err)
+		t.Fatal(err)
 	}
-	if len(reloadedFork.Messages) != 3 {
-		t.Errorf("fork should have 3 entries, got %d", len(reloadedFork.Messages))
+	ids := map[string]bool{}
+	for _, item := range page.Items {
+		ids[item.SessionID] = true
 	}
-
-	// 6. Both must appear in the session list.
-	list, err := store.List()
-	if err != nil {
-		t.Fatalf("List(): %v", err)
-	}
-	ids := make(map[string]bool)
-	for _, s := range list {
-		ids[s.ID] = true
-	}
-	if !ids["source-session"] {
-		t.Error("List() should include the original session")
-	}
-	if !ids[forked.Metadata.ID] {
-		t.Error("List() should include the forked session")
+	if len(ids) != 2 || !ids["source-session"] || !ids[fork.ID()] {
+		t.Fatalf("list=%+v", page)
 	}
 }
 
@@ -286,8 +254,8 @@ func filteredEnv(removeKeys ...string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		key := kv
-		if idx := strings.Index(kv, "="); idx >= 0 {
-			key = kv[:idx]
+		if before, _, ok := strings.Cut(kv, "="); ok {
+			key = before
 		}
 		if !remove[key] {
 			env = append(env, kv)

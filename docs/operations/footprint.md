@@ -12,7 +12,9 @@ raw measured numbers and methodology, see
 
 ## How small is it?
 
-| Dimension | Cube | Why it matters |
+The figures below are from upstream San, not measurements of Cube.
+
+| Dimension | Upstream San | Why it matters |
 |---|---|---|
 | Download (compressed `.tar.gz`) | **~12 MB** | Fits on metered, slow, or air-gapped links |
 | On-disk binary | **~40 MB** | One file, no surrounding directory tree |
@@ -69,7 +71,7 @@ toolchain can't follow:
 
 ```bash
 # On a 64-bit Raspberry Pi OS / arm64 Linux box:
-curl -fsSL https://raw.githubusercontent.com/genai-io/san/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/suanova/cube/main/install.sh | bash
 cube --version
 ```
 
@@ -87,7 +89,7 @@ variables, with no C toolchain required:
 ```bash
 # Example: 32-bit ARM (older Pi / Pi Zero), fully static, stripped
 GOOS=linux GOARCH=arm GOARM=7 CGO_ENABLED=0 \
-  go build -ldflags "-s -w" -o san ./cmd/cube
+  go build -ldflags "-s -w" -o cube ./cmd/cube
 ```
 
 ## Summary

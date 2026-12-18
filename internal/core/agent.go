@@ -1,6 +1,12 @@
 package core
 
 import (
+	"errors"
+	"iter"
+
+	sdkagent "github.com/genai-io/sdk-go/pkg/agent"
+	"github.com/genai-io/sdk-go/pkg/ai"
+
 	"context"
 	"time"
 )
@@ -15,104 +21,171 @@ import (
 // Hooks are app-layer only (hook.Engine), not part of the agent core.
 //
 // Lifecycle control:
-//   - Graceful stop: send Message{Signal: SigStop} to Inbox
-//   - Immediate stop: cancel the context passed to Run
+//   - Graceful whole-run stop: send Inbound{Signal: SigStop} to Inbox
+//   - Immediate whole-run stop: cancel the context passed to Run
+//   - Current turn only: Cancel, retaining Run for later input
 type Agent interface {
 	ID() string
 	System() System
-	Tools() Tools
+	Tools() *Tools
 
-	// Inbox is the write channel — external world sends messages to the agent.
-	// Messages are integrated into the conversation at turn boundaries.
-	//
-	// Ownership: caller owns the channel and must close it when done sending.
-	// Sending to Inbox after Run() returns may block indefinitely.
-	Inbox() chan<- Message
+	// Inbox carries control signals, which act on the agent's own goroutine
+	// between turns. The caller owns it and closes it when done; sending after
+	// Run returns may block forever.
+	Inbox() chan<- Inbound
 
-	// Outbox is the read channel — agent emits events to the external world.
-	// Events include streaming chunks, tool execution status, and turn results.
-	//
-	// Ownership: agent owns the channel and closes it when Run() returns.
-	// Outbox is single-consumer; for multiple consumers, build a fan-out on top.
+	// Outbox is where the agent reports. The agent owns it and closes it when
+	// Run returns. Single-consumer — fan out on top if you need more.
 	Outbox() <-chan Event
 
-	// Messages returns a snapshot of the conversation history.
-	// The returned slice is a shallow copy — do not mutate Message fields
-	// that contain slices or pointers (Images, ToolCalls, ToolResult).
+	// Messages is a shallow copy: do not mutate a Message's slices or
+	// pointers.
 	Messages() []Message
 
-	// SetMessages replaces the conversation history.
-	// Used by compaction (shrink context) and session restore (load saved state).
-	// The provided slice is shallow-copied; same mutation caveats as Messages().
+	// SetMessages replaces the conversation — compaction and session restore.
+	// Shallow-copied, with the same caveat as Messages.
 	SetMessages(msgs []Message)
 
-	// Append adds a message to the conversation and fires the OnMessage hook.
-	// This is the unified entry point for both paths:
-	//   Run path:   inbox → ingest (Append internally)
-	//   Direct path: caller → Append → ThinkAct
-	Append(ctx context.Context, msg Message)
+	// Append queues a message: mid-exchange it enters at the next step
+	// boundary, otherwise the next exchange opens with it. Safe from any
+	// goroutine; under Run it also wakes an idle agent.
+	Append(msg Message)
 
-	// ThinkAct runs one full inference-action cycle: PreInfer → LLM stream →
-	// tool execution → repeat until end_turn. Returns the result directly.
-	//
-	// This is the agent's atomic operation. Two callers drive it differently:
-	//   Run():   loop { waitForInput → ThinkAct }, emits TurnEvent to Outbox
-	//   Direct:  Append(msg) → ThinkAct(ctx), returns *Result synchronously
+	// Compact admits a precomputed result without blocking. On false the caller
+	// retains ownership; on true Run finishes or closes it, including on shutdown.
+	Compact(Compaction) bool
+
+	// Pending reports input not yet incorporated into the conversation.
+	Pending() int
+	// SetMaxSteps changes the next exchange budget; call only between exchanges.
+	SetMaxSteps(int)
+
+	// ThinkAct runs one exchange and returns what it produced. Run loops on
+	// it; a subagent calls it directly after Append.
 	ThinkAct(ctx context.Context) (*Result, error)
 
-	// Run starts the agent's main loop. Blocks until context cancellation or SigStop.
-	//
-	// The run loop has three phases per cycle:
-	//
-	//   Phase 1 — WAIT (blocking):
-	//     Block on Inbox until a message arrives. This is the idle state.
-	//     On SigStop or ctx.Done(): fire OnStop hooks and return.
-	//
-	//   Phase 2 — DRAIN (non-blocking):
-	//     Drain any additional messages that accumulated in Inbox.
-	//     All drained messages are appended to the conversation.
-	//
-	//   Phase 3 — THINK + ACT (inference loop):
-	//     Loop: LLM inference → tool execution → LLM inference → ...
-	//     Between each step, non-blocking drain of Inbox for new messages.
-	//     Emit streaming chunks and tool results to Outbox.
-	//     Loop until LLM returns end_turn.
-	//     Then go back to Phase 1 (wait for next message).
-	//
-	// Signals (SigStop) are checked at every phase boundary.
+	// Run is the mailbox loop: wait for an appended message, run exchanges
+	// until none is queued, repeat. Returns on ctx cancellation or SigStop.
 	Run(ctx context.Context) error
 
-	// InterruptCurrentTurn cancels the in-flight ThinkAct without ending
-	// Run. After interruption the run loop returns to waitForInput and
-	// resumes normally on the next inbox message. Use this for
-	// user-initiated mid-stream cancellation; use SigStop / ctx cancel
-	// for full shutdown.
-	//
-	// Returns a channel that closes when the in-flight ThinkAct has
-	// actually returned, so callers that need to mutate shared state
-	// right after the interrupt can serialize against the agent
-	// goroutine. When called between turns the channel is already
-	// closed and the interrupt is latched so the next iteration of the
-	// inner loop bails before starting an unwanted ThinkAct.
-	InterruptCurrentTurn() <-chan struct{}
+	// Cancel cancels the in-flight ThinkAct without ending Run and returns
+	// its receipt. Repeated calls during unwind capture the same exchange.
+	// Nil means no unfinished exchange was captured; the between-turn interrupt
+	// latch still applies. Observe execution with ExecutionDone or terminal
+	// consumer/write outcome with Wait; neither prevents successor execution.
+	Cancel() *TurnFinalization
 }
 
-// Config holds construction parameters for an agent.
+// Gate is asked before a tool runs: it may refuse the call, rewrite the
+// arguments the model sent, or vote to end the turn. One function for the
+// whole toolset — the SDK's PreTool hook — rather than a decorator around
+// every member.
 //
-// Required fields: LLM, System, Tools. NewAgent panics if any is nil.
-// Optional fields: ID, CWD, MaxSteps, InboxBuf, OutboxBuf, CompactFunc.
+// A constructor that returns one is named for the subject it answers about,
+// not for its type: tool.Permission, tool.HookedPermission, subagent.activity.
+// The field, the type and Gates already say "gate" three times at every call
+// site.
+type Gate func(ctx context.Context, c sdkagent.PreToolContext) (sdkagent.Decision, error)
+
+// ResultFilter decides what the model is told a tool produced.
 //
-// Permission is a tool-layer concern — use tool.WithPermission to wrap Tools
-// before passing them to NewAgent. See docs/concepts/permission-model.md.
+// It is asked after the tool returns and hands back the result to send in its
+// place, or nil to send what the tool gave. The one thing San does with it is
+// keep an answer too large for the window out of the conversation, replacing
+// it with a preview and a line saying where the rest was kept.
+//
+// It does not change what the interface drew: the loop reports ToolEnd before
+// asking, so a reader is never waiting on this.
+type ResultFilter func(ctx context.Context, c sdkagent.PostToolContext) (*sdkagent.Result, error)
+
+// TODO(sdk-go): pass several agent.Hook values instead; PreTool already takes the first refusal.
+// Gates asks each in order and takes the first refusal, which is the rule the
+// loop applies to several PreTool hooks. An edit to the arguments carries
+// forward to the gate after it, so a rewrite and a check can be separate
+// answers to separate questions.
+func Gates(gates ...Gate) Gate {
+	live := make([]Gate, 0, len(gates))
+	for _, g := range gates {
+		if g != nil {
+			live = append(live, g)
+		}
+	}
+	switch len(live) {
+	case 0:
+		return nil
+	case 1:
+		return live[0]
+	}
+	return func(ctx context.Context, c sdkagent.PreToolContext) (sdkagent.Decision, error) {
+		var out sdkagent.Decision
+		for _, g := range live {
+			d, err := g(ctx, c)
+			if err != nil {
+				return sdkagent.Decision{}, err
+			}
+			if d.Block {
+				return d, nil
+			}
+			if d.Arguments != "" {
+				out.Arguments = d.Arguments
+				c.Call.Input = d.Arguments
+			}
+			out.Terminate = out.Terminate || d.Terminate
+		}
+		return out, nil
+	}
+}
+
+// InferenceConfig controls how each model request is prepared. None of its
+// hooks change the native conversation.
+type InferenceConfig struct {
+	// ResolveClient is required. It sees the adapted conversation, not any
+	// request-only context, so routing headers reflect the actual turn.
+	ResolveClient func([]Message) (*ai.Client, error)
+	// AdaptMessages projects the conversation for the provider, e.g. removing
+	// unsupported image content. Nil leaves the conversation unchanged.
+	AdaptMessages func([]Message) []Message
+	// AppendContext adds request-only context after client resolution. Retries
+	// use the same context as the first attempt. Its optional callback runs
+	// when the provider responds and may return a display event.
+	AppendContext func(messages []Message, retry bool) ([]Message, func() Event)
+	// Options returns live per-call settings, such as output cap and effort.
+	Options func() []ai.Option
+}
+
+// CompactionConfig controls when and how the conversation is shortened.
+type CompactionConfig struct {
+	Budget    func() int // prompt token limit; nil or zero disables preflight compaction
+	Summarize func(context.Context, []Message) (Compaction, error)
+}
+
+// Config builds an agent. Inference.ResolveClient, System and Tools are required.
+// Permission goes in Gate; see docs/concepts/permission-model.md.
 type Config struct {
-	ID                      string
-	LLM                     LLM                                                       // required: inference backend
-	System                  System                                                    // required: system prompt layers
-	Tools                   Tools                                                     // required: available tools (wrap with tool.WithPermission for permission)
-	CompactFunc             func(ctx context.Context, msgs []Message) (string, error) // optional: summarize messages for compaction
-	CWD                     string
+	ID         string
+	Inference  InferenceConfig
+	Compaction CompactionConfig
+	System     System
+	Tools      *Tools
+	// Gate is asked before each tool runs and may refuse the call or rewrite
+	// what the model sent. Nil lets everything through.
+	Gate Gate
+	// ResultFilter decides what the model is told a tool produced. Nil sends
+	// every result through as the tool gave it.
+	ResultFilter ResultFilter
+	// InferenceAdmission runs after request preparation, before model dispatch.
+	// Errors stop the turn without retry or recovery. Nil keeps SDK defaults.
+	InferenceAdmission func(context.Context, sdkagent.InferenceAdmission) error
+	// ToolAdmission runs after Gate checks and rewrites, before tool dispatch.
+	// Errors stop the batch, but do not undo already-started tools.
+	ToolAdmission func(context.Context, sdkagent.ToolAdmission) error
+	// OutputAdmission runs after output hooks and ID assignment, before history
+	// and MessageAdded publication. Errors stop the turn; streamed fragments and
+	// end notifications may already be visible. Inputs and replay are not covered.
+	// Nil admission callbacks preserve the SDK's default path and costs.
+	OutputAdmission         func(context.Context, sdkagent.OutputAdmission) error
 	MaxSteps                int           // max LLM inference steps per turn, 0 = unlimited
-	MaxOutputRecovery       int           // max retries on truncated output, 0 = use default (3)
+	MaxContinuations        int           // how many times a model cut off by the output cap is asked to carry on, 0 = use default (3)
 	MaxTurnRetries          int           // max retries per inference step on transient stream errors, 0 = use default (2)
 	StreamFirstChunkTimeout time.Duration // abort if no first chunk arrives within this long, 0 = use default (5m)
 	StreamIdleTimeout       time.Duration // abort a stream that goes silent between chunks for this long, 0 = use default (60s)
@@ -120,16 +193,32 @@ type Config struct {
 	OutboxBuf               int           // outbox channel buffer size, default 64; -1 = no outbox (subagent path)
 	// OnEvent observes lifecycle events synchronously, even when OutboxBuf is -1.
 	OnEvent func(Event)
+	OnStep  func(context.Context)
 }
+
+// Deliberately small: ride out a brief blip — overload, a rate limit, a
+// dropped connection — not a sustained outage.
+const (
+	defaultMaxTurnRetries = 2
+	// Three, because a fourth continuation of the same answer is a prompt
+	// problem rather than a budget one.
+	defaultMaxContinuations = 3
+	// Generous, because a reasoning model may think a long time before its
+	// first token. It only catches a connection that hangs at open.
+	defaultFirstChunkTimeout = 5 * time.Minute
+	// The gap *between* chunks once a response has started — a much tighter
+	// signal that an in-flight stream has stalled.
+	defaultStreamIdleTimeout = 60 * time.Second
+)
 
 // NewAgent creates an agent from config.
 //
-// Panics if LLM, System, or Tools is nil — these are required capabilities.
+// Panics without a client resolver, system prompt, or tool registry.
 // Inbox is owned by the caller (caller closes when done sending).
 // Outbox is owned by the agent (closed when Run returns).
 func NewAgent(cfg Config) Agent {
-	if cfg.LLM == nil {
-		panic("core.NewAgent: LLM is required")
+	if cfg.Inference.ResolveClient == nil {
+		panic("core.NewAgent: Inference.ResolveClient is required")
 	}
 	if cfg.System == nil {
 		panic("core.NewAgent: System is required")
@@ -146,6 +235,9 @@ func NewAgent(cfg Config) Agent {
 	if cfg.MaxTurnRetries <= 0 {
 		cfg.MaxTurnRetries = defaultMaxTurnRetries
 	}
+	if cfg.MaxContinuations <= 0 {
+		cfg.MaxContinuations = defaultMaxContinuations
+	}
 	if cfg.StreamFirstChunkTimeout <= 0 {
 		cfg.StreamFirstChunkTimeout = defaultFirstChunkTimeout
 	}
@@ -159,29 +251,53 @@ func NewAgent(cfg Config) Agent {
 	}
 
 	a := &agent{
-		id:                cfg.ID,
-		system:            cfg.System,
-		tools:             cfg.Tools,
-		compactFunc:       cfg.CompactFunc,
-		llm:               cfg.LLM,
-		cwd:               cfg.CWD,
-		maxSteps:          cfg.MaxSteps,
-		maxOutputRecovery: cfg.MaxOutputRecovery,
-		maxTurnRetries:    cfg.MaxTurnRetries,
-		firstChunkTimeout: cfg.StreamFirstChunkTimeout,
-		idleTimeout:       cfg.StreamIdleTimeout,
-		inbox:             make(chan Message, cfg.InboxBuf),
-		outbox:            outbox,
-		onEvent:           cfg.OnEvent,
+		id:           cfg.ID,
+		system:       cfg.System,
+		tools:        cfg.Tools,
+		inference:    cfg.Inference,
+		compaction:   cfg.Compaction,
+		gate:         cfg.Gate,
+		resultFilter: cfg.ResultFilter,
+		inbox:        make(chan Inbound, cfg.InboxBuf),
+		wake:         make(chan struct{}, 1),
+		outbox:       outbox,
+		onEvent:      cfg.OnEvent,
+		onStep:       cfg.OnStep,
 	}
+
+	// The SDK agent needs a client and San has none yet: which one answers a
+	// turn depends on what the turn sends, so PreInfer resolves it per call.
+	// The placeholder is replaced before it is ever used, and if the
+	// application cannot produce one the turn fails with its reason rather
+	// than construction panicking.
+	inner, err := sdkagent.New(clientFromPreInfer,
+		sdkagent.WithMaxSteps(cfg.MaxSteps),
+		// Two budgets that used to be one. WithRetry replays a call the loop
+		// knows how to replay; WithContinuation asks a model cut off by the
+		// output cap to carry on, in San's own words.
+		sdkagent.WithRetry(cfg.MaxTurnRetries, backoffBase),
+		sdkagent.WithContinuation(cfg.MaxContinuations, OutputLimitResumePrompt),
+		sdkagent.WithStreamTimeout(cfg.StreamFirstChunkTimeout, cfg.StreamIdleTimeout),
+		// Every message in the conversation gets a name, which is what the
+		// session's append-only writer dedupes by.
+		sdkagent.WithMessageIDs(NewMessageID),
+		sdkagent.WithHooks(a.hooks()),
+		sdkagent.WithInferenceAdmission(cfg.InferenceAdmission),
+		sdkagent.WithToolAdmission(cfg.ToolAdmission),
+		sdkagent.WithOutputAdmission(cfg.OutputAdmission),
+	)
+	if err != nil {
+		panic("core.NewAgent: " + err.Error())
+	}
+	a.inner = inner
 	// Mirror system + tools mutations onto the event bus. Attach after
 	// construction so each registry replays its initial members back to the
-	// observer — the recorder sees a complete event chain from t0.
+	// observer — the writer sees a complete event chain from t0.
 	cfg.System.SetObserver(func(c SystemChange) {
-		a.emitTelemetry(SystemChangeEvent(a.id, c))
+		a.emitTelemetry(c)
 	})
 	cfg.Tools.SetObserver(func(c ToolsChange) {
-		a.emitTelemetry(ToolsChangeEvent(a.id, c))
+		a.emitTelemetry(c)
 	})
 	return a
 }
@@ -189,173 +305,87 @@ func NewAgent(cfg Config) Agent {
 // Result represents the outcome of one completed turn (end_turn).
 // Emitted to Outbox as Event{Type: OnTurn, Data: result}.
 type Result struct {
-	Content      string     // final text output of this turn
-	Messages     []Message  // full conversation history
-	Steps        int        // LLM inference steps in this turn
-	ToolUses     int        // tool calls in this turn
-	InputTokens  int        // input tokens consumed
-	OutputTokens int        // output tokens produced
-	StopReason   StopReason // why the loop stopped
-	StopDetail   string     // human-readable detail (e.g. hook block reason)
+	Finalization *TurnFinalization `json:"-"` // mailbox terminal-consumer receipt; nil for direct ThinkAct
+	Content      string            // final text output of this turn
+	Messages     []Message         // full conversation history
+	Steps        int               // LLM inference steps in this turn
+	ToolUses     int               // tool calls in this turn
+	Usage        Usage             // what every inference in this turn spent, summed
+	StopReason   StopReason        // why the loop stopped
+	StopDetail   string            // human-readable detail (e.g. hook block reason)
 }
 
 // EventType identifies an agent lifecycle event.
-type EventType string
+// Event is one thing that happened: the SDK's twelve, verbatim, plus the six
+// below. San adds only what the loop has no concept of, because it is about
+// the mailbox and the registries rather than one exchange.
+//
+//	sdkagent.MessageAdded     MessagesReplaced                     the conversation changing
+//	sdkagent.InferenceStart   InferenceUpdate     InferenceEnd     one inference
+//	sdkagent.ToolStart        ToolUpdate          ToolEnd          one tool call
+//	sdkagent.CompactionStart                      CompactionEnd    the shortening span
+//	sdkagent.TurnStart                            TurnEnd          one exchange
+type Event any
 
-// Agent lifecycle events — emitted to the Outbox for TUI rendering.
-const (
-	OnStart   EventType = "AgentStart" // agent begins
-	OnStop    EventType = "AgentStop"  // agent ends (error or nil in Data)
-	PreInfer  EventType = "PreInfer"   // before LLM call
-	PostInfer EventType = "PostInfer"  // after LLM response (*InferResponse in Data)
-	OnChunk   EventType = "Chunk"      // streaming chunk (Chunk in Data)
+// AgentStarted and AgentStopped bracket Run — the agent's life, however many
+// turns wide. The loop is handed one exchange and never learns there was a
+// mailbox.
+type AgentStarted struct{}
 
-	// OnStreamReset fires when a transient stream failure is about to be
-	// retried: the partial assistant output streamed so far must be discarded
-	// before the next attempt re-streams from scratch (no payload).
-	OnStreamReset EventType = "StreamReset"
-	PreTool       EventType = "PreTool"  // before tool execution (ToolCall in Data)
-	PostTool      EventType = "PostTool" // after tool execution (ToolResult in Data)
-	OnMessage     EventType = "Message"  // message received on inbox (Message in Data)
-	OnAppend      EventType = "Append"   // message appended to conversation chain (Message in Data)
-	OnTurn        EventType = "Turn"     // think+act cycle completed (Result in Data)
-	OnCompact     EventType = "Compact"  // conversation compacted (CompactInfo in Data)
+type AgentStopped struct{ Err error }
 
-	// OnCompactStart fires when auto-compaction begins, before the (blocking,
-	// non-streaming) summarization call. It lets the UI show a "Compacting…"
-	// progress line for the several-second window that would otherwise look
-	// frozen. Data is CompactStart. Manual /compact drives this indicator from
-	// the UI side and does not emit it.
-	OnCompactStart EventType = "CompactStart"
+// TurnEnded closes a San turn: however many exchanges the mailbox drained into
+// it, not sdkagent.TurnEnd, which closes one.
+type TurnEnded struct{ Result Result }
 
-	// OnSystemChange fires when a system-prompt section is added, replaced,
-	// or removed. Data is SystemChange. Non-critical telemetry — never blocks
-	// the outbox on backpressure.
-	OnSystemChange EventType = "SystemChange"
-
-	// OnToolsChange fires when a tool is registered or unregistered. Data is
-	// ToolsChange. Like OnSystemChange, non-blocking telemetry.
-	OnToolsChange EventType = "ToolsChange"
-)
-
-// Event carries context for an agent lifecycle point.
-// Emitted to Outbox for TUI observation.
-type Event struct {
-	Type   EventType // which event
-	Source string    // who triggered (agent ID, tool name, "user")
-	Data   any       // payload — type depends on EventType (see above)
-}
-
-// Event.Data type helpers — reduce boilerplate in handlers.
-
-func (e Event) ToolCall() (ToolCall, bool)         { tc, ok := e.Data.(ToolCall); return tc, ok }
-func (e Event) ToolResult() (ToolResult, bool)     { tr, ok := e.Data.(ToolResult); return tr, ok }
-func (e Event) Message() (Message, bool)           { m, ok := e.Data.(Message); return m, ok }
-func (e Event) Result() (Result, bool)             { r, ok := e.Data.(Result); return r, ok }
-func (e Event) Response() (*InferResponse, bool)   { r, ok := e.Data.(*InferResponse); return r, ok }
-func (e Event) Chunk() (Chunk, bool)               { c, ok := e.Data.(Chunk); return c, ok }
-func (e Event) Error() (error, bool)               { err, ok := e.Data.(error); return err, ok }
-func (e Event) CompactInfo() (CompactInfo, bool)   { ci, ok := e.Data.(CompactInfo); return ci, ok }
-func (e Event) CompactStart() (CompactStart, bool) { cs, ok := e.Data.(CompactStart); return cs, ok }
-
-// CompactStart carries the pre-compaction message count for the OnCompactStart
-// event so the progress line can read "Compacting N messages…".
-type CompactStart struct {
-	Count int
-}
-
-// CompactInfo carries compaction details for the OnCompact event.
-type CompactInfo struct {
+// Compacted is what a compaction collapsed to. The loop reports the span; the
+// summary and its ID are the application's.
+type Compacted struct {
 	Summary       string
+	Reminders     []string
 	OriginalCount int
-	// SummaryMessageID is the ID of the synthetic summary message that replaces
-	// the pre-compaction chain. The session recorder writes it as the transcript
-	// compaction boundary so replay truncates history at the summary instead of
-	// resurrecting the summarized-away messages.
+	// SummaryMessageID names the summary that replaced the chain. The writer
+	// writes it as the transcript boundary, so replay truncates there instead
+	// of resurrecting the summarized-away messages.
 	SummaryMessageID string
-	// Trigger is "auto" (proactive/reactive in-loop compaction) or "manual"
-	// (user /compact). Observers use it to vary post-compaction behavior.
+	// Trigger is "auto" or "manual" (/compact).
 	Trigger string
 }
 
-// InferenceContext is the PreInfer payload — what was about to be sent to the
-// LLM, expressed as content-addressed digests so consumers (trace recorder,
-// debug logger) can reference inputs without copying them on every turn.
-type InferenceContext struct {
-	SystemDigest string   // sha256 of rendered system prompt
-	ToolsDigest  string   // sha256 of canonicalized tool schemas
-	MessageIDs   []string // active chain at request time, in send order
-}
-
-func (e Event) InferenceContext() (InferenceContext, bool) {
-	ic, ok := e.Data.(InferenceContext)
-	return ic, ok
-}
-
-// SystemChange describes one mutation to the system prompt's section map.
-// Emitted on Use/Drop. The recorder translates these into
-// system.section.added / system.section.removed records.
+// SystemChange is one mutation to the system prompt's section map, emitted on
+// Use/Drop. The writer writes these as system.section.added / .removed.
 type SystemChange struct {
-	Name    string // section name (stable across mutations)
-	Slot    int    // render slot
-	Content string // rendered content; empty when Removed
-	Removed bool   // true on Drop, false on Use
-	Caller  string // who triggered the mutation (e.g. "system:init", "command:/identity")
+	Name    string // stable across mutations
+	Slot    int
+	Content string // empty when Removed
+	Removed bool
+	Caller  string // e.g. "system:init", "command:/identity"
 }
 
-func (e Event) SystemChange() (SystemChange, bool) {
-	c, ok := e.Data.(SystemChange)
-	return c, ok
-}
-
-// ToolsChange describes one mutation to the tool registry. On removal,
-// Schema.Name carries the dropped tool's name and other fields are zero.
+// ToolsChange is one mutation to the tool registry.
 type ToolsChange struct {
-	Schema  ToolSchema // populated on Add (zero on Remove)
-	Name    string     // populated on Remove (empty on Add)
-	Removed bool       // true on Remove, false on Add
-	Caller  string     // who triggered the mutation
+	Schema  ToolSchema // set on Add
+	Name    string     // set on Remove
+	Removed bool
+	Caller  string
 }
 
-func (e Event) ToolsChange() (ToolsChange, bool) {
-	c, ok := e.Data.(ToolsChange)
-	return c, ok
-}
+// clientFromPreInfer is the client the agent is built on, named for where the
+// real one comes from: San cannot supply it here, because which client answers
+// a turn depends on what that turn sends, so PreInfer resolves it per call with
+// the conversation in hand and replaces this every time.
+//
+// Reaching it therefore means San handed the loop an agent it never configured,
+// and it says exactly that rather than failing as though a model had been asked
+// and had not answered.
+var clientFromPreInfer = ai.NewClientWithDriver(unconfiguredDriver{}, ai.Model{ID: "unconfigured", API: "stub"})
 
-// Typed event constructors — enforce correct Data types at construction.
+type unconfiguredDriver struct{}
 
-func StartEvent(agentID string) Event { return Event{Type: OnStart, Source: agentID} }
-func StopEvent(agentID string, err error) Event {
-	return Event{Type: OnStop, Source: agentID, Data: err}
-}
-func ChunkEvent(agentID string, c Chunk) Event { return Event{Type: OnChunk, Source: agentID, Data: c} }
-func StreamResetEvent(agentID string) Event    { return Event{Type: OnStreamReset, Source: agentID} }
-func MessageEvent(agentID string, msg Message) Event {
-	return Event{Type: OnMessage, Source: agentID, Data: msg}
-}
-func AppendEvent(agentID string, msg Message) Event {
-	return Event{Type: OnAppend, Source: agentID, Data: msg}
-}
-func TurnEvent(agentID string, r Result) Event { return Event{Type: OnTurn, Source: agentID, Data: r} }
-func PreInferEvent(agentID string, ctx InferenceContext) Event {
-	return Event{Type: PreInfer, Source: agentID, Data: ctx}
-}
-func PostInferEvent(agentID string, r *InferResponse) Event {
-	return Event{Type: PostInfer, Source: agentID, Data: r}
-}
-func PreToolEvent(tc ToolCall) Event    { return Event{Type: PreTool, Source: tc.Name, Data: tc} }
-func PostToolEvent(tr ToolResult) Event { return Event{Type: PostTool, Source: tr.ToolName, Data: tr} }
-func CompactEvent(agentID string, info CompactInfo) Event {
-	return Event{Type: OnCompact, Source: agentID, Data: info}
-}
-func CompactStartEvent(agentID string, cs CompactStart) Event {
-	return Event{Type: OnCompactStart, Source: agentID, Data: cs}
-}
+func (unconfiguredDriver) Name() string { return "unconfigured" }
 
-func SystemChangeEvent(agentID string, c SystemChange) Event {
-	return Event{Type: OnSystemChange, Source: agentID, Data: c}
-}
-
-func ToolsChangeEvent(agentID string, c ToolsChange) Event {
-	return Event{Type: OnToolsChange, Source: agentID, Data: c}
+func (unconfiguredDriver) Stream(context.Context, *ai.Request) iter.Seq2[ai.Delta, error] {
+	return func(yield func(ai.Delta, error) bool) {
+		yield(ai.Delta{}, errors.New("core: no model was configured for this turn"))
+	}
 }

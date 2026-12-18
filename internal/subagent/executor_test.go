@@ -1,46 +1,36 @@
 package subagent
 
 import (
+	"github.com/genai-io/san/internal/setting"
+	"github.com/genai-io/sdk-go/pkg/ai"
+
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/genai-io/san/internal/core"
+	"github.com/genai-io/san/internal/core/system"
 	"github.com/genai-io/san/internal/llm"
-	"github.com/genai-io/san/internal/setting"
 	"github.com/genai-io/san/internal/skill"
+	"github.com/genai-io/san/internal/task"
 	"github.com/genai-io/san/internal/tool"
-	_ "github.com/genai-io/san/internal/tool/registry" // registers built-in schemas used by tool.Set.Tools
+	"github.com/genai-io/san/internal/tool/perm"
+	_ "github.com/genai-io/san/internal/tool/register" // registers built-in schemas used by tool.Set.Tools
+	"github.com/genai-io/sdk-go/pkg/ai/aitest"
 )
 
 // llm.ParseVendorModel gates "vendor/model" routing on registered providers, so
 // the tests that exercise routing register the vendors they reference. (The app
-// wires these via blank imports in cmd/cube/main.go.)
+// wires these via blank imports in cmd/san/main.go.)
 func init() {
 	llm.RegisterProviderDisplay(llm.DeepSeek, llm.ProviderDisplay{Name: "DeepSeek"})
 	llm.RegisterProviderDisplay(llm.Anthropic, llm.ProviderDisplay{Name: "Anthropic"})
-}
-
-type stubSubagentSessionStore struct {
-	saveParentID string
-	saveTitle    string
-	saveModelID  string
-	saveCwd      string
-	saveMessages []core.Message
-}
-
-func (s *stubSubagentSessionStore) SaveSubagentConversation(parentSessionID, title, modelID, cwd string, messages []core.Message) (string, string, error) {
-	s.saveParentID = parentSessionID
-	s.saveTitle = title
-	s.saveModelID = modelID
-	s.saveCwd = cwd
-	s.saveMessages = append([]core.Message(nil), messages...)
-	return "agent-1", "/tmp/transcripts/agent-1.jsonl", nil
 }
 
 func TestPrepareRunConfigRespectsOverrides(t *testing.T) {
@@ -55,7 +45,7 @@ func TestPrepareRunConfigRespectsOverrides(t *testing.T) {
 		t.Fatalf("prepareRunConfig() error: %v", err)
 	}
 
-	if rc.displayName != "Editor" {
+	if rc.displayName != "Agent" {
 		t.Fatalf("expected mode-based display name, got %q", rc.displayName)
 	}
 	if rc.modelID != "override-model" {
@@ -72,7 +62,7 @@ func TestPrepareRunConfigRespectsOverrides(t *testing.T) {
 	}
 }
 
-func TestPrepareRunConfigDoesNotLowerMinimumMaxSteps(t *testing.T) {
+func TestPrepareRunConfigHonorsSmallerStepBudget(t *testing.T) {
 	executor := &Executor{parentModelID: "parent-model"}
 
 	rc, err := executor.prepareRunConfig(context.Background(), tool.AgentExecRequest{
@@ -82,8 +72,18 @@ func TestPrepareRunConfigDoesNotLowerMinimumMaxSteps(t *testing.T) {
 		t.Fatalf("prepareRunConfig() error: %v", err)
 	}
 
-	if rc.maxSteps != defaultMaxSteps {
-		t.Fatalf("expected low max steps override to be raised to %d, got %d", defaultMaxSteps, rc.maxSteps)
+	if rc.maxSteps != 20 {
+		t.Fatalf("expected explicit budget of 20, got %d", rc.maxSteps)
+	}
+}
+
+func TestPrepareRunConfigHonorsAgentStepBudget(t *testing.T) {
+	executor := &Executor{parentModelID: "parent-model"}
+	rc, err := executor.prepareRunConfig(context.Background(), tool.AgentExecRequest{
+		ResolvedAgentConfig: &AgentConfig{Name: "reviewer", MaxSteps: 10},
+	})
+	if err != nil || rc.maxSteps != 10 {
+		t.Fatalf("configured budget ignored: config=%+v, err=%v", rc, err)
 	}
 }
 
@@ -107,18 +107,20 @@ func TestResolveModelUsesConfigBeforeParent(t *testing.T) {
 
 type stubProvider struct{}
 
-func (stubProvider) Stream(context.Context, llm.CompletionOptions) <-chan llm.StreamChunk { return nil }
-func (stubProvider) ListModels(context.Context) ([]llm.ModelInfo, error)                  { return nil, nil }
-func (stubProvider) Name() string                                                         { return "stub" }
+func (stubProvider) Client(string, map[string]string) (*ai.Client, error) {
+	return nil, errors.New("no client: this double never streams")
+}
+func (stubProvider) ListModels(context.Context) ([]llm.ModelInfo, error) { return nil, nil }
+func (stubProvider) Name() string                                        { return "stub" }
 
 // stubResolver records the vendor it was asked to resolve.
 type stubResolver struct {
 	provider llm.Provider
-	vendor   llm.Name
+	vendor   llm.ProviderID
 	err      error
 }
 
-func (s *stubResolver) Resolve(_ context.Context, p llm.Name) (llm.Provider, error) {
+func (s *stubResolver) Resolve(_ context.Context, p llm.ProviderID) (llm.Provider, error) {
 	s.vendor = p
 	return s.provider, s.err
 }
@@ -164,96 +166,9 @@ func TestResolveModelResolverErrorInheritsParent(t *testing.T) {
 	}
 }
 
-func newModelStore(t *testing.T, models []llm.ModelInfo) *llm.Store {
-	t.Helper()
-	t.Setenv("HOME", t.TempDir())
-	store, err := llm.NewStore()
-	if err != nil {
-		t.Fatalf("llm.NewStore() error: %v", err)
-	}
-	if err := store.CacheModels(llm.OpenAI, llm.AuthSubscription, models); err != nil {
-		t.Fatalf("CacheModels() error: %v", err)
-	}
-	return store
-}
-
-func TestResolveModelUnavailableOverrideInheritsParent(t *testing.T) {
-	executor := &Executor{
-		provider:           stubProvider{},
-		modelStore:         newModelStore(t, []llm.ModelInfo{{ID: "gpt-5.6-sol"}}),
-		parentProviderName: llm.OpenAI,
-		parentAuthMethod:   llm.AuthSubscription,
-		parentModelID:      "gpt-5.6-sol",
-	}
-
-	_, modelID, err := executor.resolveModel(context.Background(), "haiku", "")
-	if err != nil {
-		t.Fatalf("resolveModel() error: %v", err)
-	}
-	if modelID != executor.parentModelID {
-		t.Fatalf("resolveModel(haiku) model = %q, want parent %q", modelID, executor.parentModelID)
-	}
-}
-
-func TestResolveModelUnavailableParentProviderQualifiedOverrideInheritsParent(t *testing.T) {
-	executor := &Executor{
-		provider:           stubProvider{},
-		resolver:           &stubResolver{provider: stubProvider{}},
-		modelStore:         newModelStore(t, []llm.ModelInfo{{ID: "gpt-5.6-sol"}}),
-		parentProviderName: llm.OpenAI,
-		parentAuthMethod:   llm.AuthSubscription,
-		parentModelID:      "gpt-5.6-sol",
-	}
-
-	_, modelID, err := executor.resolveModel(context.Background(), "openai/nonexistent-model", "")
-	if err != nil {
-		t.Fatalf("resolveModel() error: %v", err)
-	}
-	if modelID != executor.parentModelID {
-		t.Fatalf("resolveModel(openai/nonexistent-model) model = %q, want parent %q", modelID, executor.parentModelID)
-	}
-}
-
-func TestResolveModelEmptyCachedCatalogInheritsParent(t *testing.T) {
-	executor := &Executor{
-		provider:           stubProvider{},
-		modelStore:         newModelStore(t, nil),
-		parentProviderName: llm.OpenAI,
-		parentAuthMethod:   llm.AuthSubscription,
-		parentModelID:      "gpt-5.6-sol",
-	}
-
-	_, modelID, err := executor.resolveModel(context.Background(), "haiku", "")
-	if err != nil {
-		t.Fatalf("resolveModel() error: %v", err)
-	}
-	if modelID != executor.parentModelID {
-		t.Fatalf("resolveModel(haiku) model = %q, want parent %q", modelID, executor.parentModelID)
-	}
-}
-
-func TestResolveModelAvailableOverrideIsPreserved(t *testing.T) {
-	executor := &Executor{
-		provider: stubProvider{},
-		modelStore: newModelStore(t, []llm.ModelInfo{
-			{ID: "gpt-5.6-sol"},
-			{ID: "gpt-5.6-terra"},
-		}),
-		parentProviderName: llm.OpenAI,
-		parentAuthMethod:   llm.AuthSubscription,
-		parentModelID:      "gpt-5.6-sol",
-	}
-
-	_, modelID, err := executor.resolveModel(context.Background(), "gpt-5.6-terra", "")
-	if err != nil {
-		t.Fatalf("resolveModel() error: %v", err)
-	}
-	if modelID != "gpt-5.6-terra" {
-		t.Fatalf("resolveModel() model = %q, want gpt-5.6-terra", modelID)
-	}
-}
-
-func TestResolveModelMissingCatalogLeavesOverrideUnverified(t *testing.T) {
+// A bare override goes to the parent provider as asked; a model it lacks is
+// caught by the retry on the parent model, not checked up front.
+func TestResolveModelBareOverridePassesThrough(t *testing.T) {
 	executor := &Executor{provider: stubProvider{}, parentModelID: "gpt-5.6-sol"}
 
 	_, modelID, err := executor.resolveModel(context.Background(), "haiku", "")
@@ -261,14 +176,14 @@ func TestResolveModelMissingCatalogLeavesOverrideUnverified(t *testing.T) {
 		t.Fatalf("resolveModel() error: %v", err)
 	}
 	if modelID != "claude-haiku-4-5" {
-		t.Fatalf("resolveModel() model = %q, want unresolved override to pass through", modelID)
+		t.Fatalf("resolveModel() model = %q, want the override to pass through", modelID)
 	}
 }
 
 func TestParseVendorModel(t *testing.T) {
 	tests := []struct {
 		ref    string
-		vendor llm.Name
+		vendor llm.ProviderID
 		model  string
 		ok     bool
 	}{
@@ -328,10 +243,10 @@ func TestBuildUnfinishedAgentResultUsesPreparedRunMetadata(t *testing.T) {
 
 	result := executor.buildUnfinishedAgentResult(run, &core.Result{
 		Content:    "partial",
-		Messages:   []core.Message{{Role: core.RoleAssistant, Content: "partial"}},
+		Messages:   []core.Message{{Role: ai.RoleAssistant, Content: ai.TextContent("partial")}},
 		Steps:      2,
 		ToolUses:   1,
-		StopReason: core.StopCancelled,
+		StopReason: core.StopCanceled,
 	})
 	if result == nil {
 		t.Fatal("expected cancelled result")
@@ -373,15 +288,15 @@ func TestFormatToolActivityPreservesLiteralSubagentName(t *testing.T) {
 	}
 }
 
-func TestFormatToolActivityNamesGeneralAgentByMode(t *testing.T) {
+func TestFormatToolActivityUsesOneDefaultAgentLabel(t *testing.T) {
 	for _, tc := range []struct {
 		agent string
 		mode  string
 		desc  string
 		want  string
 	}{
-		{agent: "", mode: "explore", desc: "inspect repo", want: "Agent - Explorer: inspect repo"},
-		{agent: "", mode: "acceptEdits", desc: "update files", want: "Agent - Editor: update files"},
+		{agent: "", mode: "explore", desc: "inspect repo", want: "Agent - Agent: inspect repo"},
+		{agent: "", mode: "acceptEdits", desc: "update files", want: "Agent - Agent: update files"},
 		{agent: "subagent", mode: "explore", desc: "inspect repo", want: "Agent - Subagent: inspect repo"},
 		{agent: "explorer", mode: "acceptEdits", desc: "update files", want: "Agent - Explorer: update files"},
 	} {
@@ -460,20 +375,125 @@ Use conventional commits.
 }
 
 func TestExploreBriefDescribesEffectiveReadOnlyBashConstraint(t *testing.T) {
-	executor := &Executor{}
-	brief := executor.buildBrief(&AgentConfig{
+	config := &AgentConfig{
 		Name: "subagent",
 		AllowTools: ToolList{
 			{Name: "Read"},
 			{Name: "Bash", Pattern: "git diff*"},
 		},
-	}, PermissionExplore)
-
-	if !slices.Contains(brief.ToolConstraints, "Bash limited to commands classified as read-only") {
-		t.Fatalf("tool constraints = %#v, want read-only Bash policy", brief.ToolConstraints)
 	}
-	if slices.Contains(brief.ToolConstraints, "Bash(git diff*)") {
-		t.Fatalf("tool constraints should describe effective policy, got %#v", brief.ToolConstraints)
+	constraints := effectiveToolConstraints(config, PermissionExplore, []core.ToolSchema{{Name: "Read"}, {Name: "Bash"}})
+
+	if !slices.Contains(constraints, "Bash limited to commands classified as read-only") {
+		t.Fatalf("tool constraints = %#v, want read-only Bash policy", constraints)
+	}
+	if slices.Contains(constraints, "Bash(git diff*)") {
+		t.Fatalf("tool constraints should describe effective policy, got %#v", constraints)
+	}
+	if constraints := effectiveToolConstraints(config, PermissionExplore, []core.ToolSchema{{Name: "Read"}}); len(constraints) != 0 {
+		t.Fatalf("constraints describe an unavailable shell: %#v", constraints)
+	}
+}
+
+func TestSubagentPrefersReadWhenReadAndShellAreAvailable(t *testing.T) {
+	schemas := filterSchemasForPermission(newAgentToolSet(nil, nil, nil, nil).Tools(), PermissionExplore, nil, false)
+	brief := system.SubagentBrief{ToolGuidance: fileReadToolGuidance(schemas, PermissionExplore)}
+	prompt := system.Build(core.ScopeSubagent, system.WithSubagentIdentity(brief)).Prompt()
+	if !strings.Contains(prompt, "Use Read for file contents") || !strings.Contains(prompt, "avoid cat/head/tail/sed") {
+		t.Fatalf("subagent prompt lacks file-read guidance:\n%s", prompt)
+	}
+}
+
+func TestSubagentFileReadingGuidanceFollowsEffectiveTools(t *testing.T) {
+	stubDir := t.TempDir()
+	catStub := "cat"
+	if runtime.GOOS == "windows" {
+		catStub += ".exe"
+		if pathext := os.Getenv("PATHEXT"); !strings.Contains(strings.ToUpper(pathext), ".EXE") {
+			if pathext == "" {
+				t.Setenv("PATHEXT", ".EXE")
+			} else {
+				t.Setenv("PATHEXT", ".EXE;"+pathext)
+			}
+		}
+	}
+	if err := os.WriteFile(filepath.Join(stubDir, catStub), []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pathEnv := stubDir
+	if existing := os.Getenv("PATH"); existing != "" {
+		pathEnv += string(os.PathListSeparator) + existing
+	}
+	t.Setenv("PATH", pathEnv)
+
+	for _, tc := range []struct {
+		name    string
+		schemas []core.ToolSchema
+		want    string
+	}{
+		{"read only", []core.ToolSchema{{Name: "Read"}}, "Use Read for file contents"},
+		{"bash only", []core.ToolSchema{{Name: "Bash"}}, "cat path"},
+		{"powershell only", []core.ToolSchema{{Name: "PowerShell"}}, "Get-Content path"},
+		{"no file tools", nil, "Report the task as blocked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			guide := fileReadToolGuidance(tc.schemas, PermissionExplore)
+			if !strings.Contains(guide, tc.want) {
+				t.Fatalf("guidance = %q, want %q", guide, tc.want)
+			}
+		})
+	}
+	for _, shell := range []struct{ name, command string }{
+		{"Bash", "cat path"}, {"PowerShell", "Get-Content path"},
+	} {
+		guide := fileReadToolGuidance([]core.ToolSchema{{Name: shell.name}}, PermissionExplore)
+		if !strings.Contains(guide, "interpreters") || strings.Contains(guide, "Use Read") {
+			t.Fatalf("shell-only explore guidance = %q", guide)
+		}
+		allowed, reason := subagentPermissionFunc(PermissionExplore, nil, nil)(context.Background(), shell.name, map[string]any{"command": shell.command})
+		if !allowed {
+			t.Fatalf("suggested command %q is denied: %s", shell.command, reason)
+		}
+	}
+	allowed, reason := subagentPermissionFunc(PermissionExplore, nil, nil)(context.Background(), tool.ToolBash, map[string]any{"command": "python3 -c 'print(1)'"})
+	if allowed || !strings.Contains(reason, "interpreters") {
+		t.Fatalf("explore interpreter permission = %v, %q", allowed, reason)
+	}
+}
+
+func TestBashReadFallbackGuidanceAdaptsToAvailableCommands(t *testing.T) {
+	has := func(cmds ...string) func(string) bool {
+		return func(name string) bool {
+			for _, cmd := range cmds {
+				if cmd == name {
+					return true
+				}
+			}
+			return false
+		}
+	}
+
+	withRG := bashReadFallbackGuidance(has("cat", "head", "rg", "grep"))
+	if !strings.Contains(withRG, "cat path, head -n 100 path, or rg -n '^' path") {
+		t.Fatalf("with rg = %q", withRG)
+	}
+
+	withGrepOnly := bashReadFallbackGuidance(has("cat", "head", "grep"))
+	if !strings.Contains(withGrepOnly, "cat path, head -n 100 path, or grep -n '^' path") || strings.Contains(withGrepOnly, "rg -n") {
+		t.Fatalf("with grep only = %q", withGrepOnly)
+	}
+	if allowed, reason := subagentPermissionFunc(PermissionExplore, nil, nil)(context.Background(), tool.ToolBash, map[string]any{"command": "grep -n '^' path"}); !allowed {
+		t.Fatalf("explore denied fallback grep command: %s", reason)
+	}
+
+	catAndHead := bashReadFallbackGuidance(has("cat", "head"))
+	if !strings.Contains(catAndHead, "cat path or head -n 100 path") || strings.Contains(catAndHead, "rg -n") || strings.Contains(catAndHead, "grep -n") {
+		t.Fatalf("cat and head = %q", catAndHead)
+	}
+
+	minimal := bashReadFallbackGuidance(has())
+	if minimal != "Read is unavailable. Read file contents with Bash, subject to the tool constraints." {
+		t.Fatalf("minimal = %q", minimal)
 	}
 }
 
@@ -493,20 +513,24 @@ func TestSkillsDirectoryFollowsReachableTools(t *testing.T) {
 
 func TestCanEditWorkspace(t *testing.T) {
 	cases := []struct {
-		name  string
-		mode  PermissionMode
-		allow ToolList
-		want  bool
+		name      string
+		mode      PermissionMode
+		allow     ToolList
+		canPrompt bool
+		want      bool
 	}{
-		{"edit mode can edit", PermissionAcceptEdits, nil, true},
-		{"bypass mode can edit", PermissionBypass, nil, true},
-		{"explore mode is read-only", PermissionExplore, nil, false},
-		{"default mode alone cannot edit", PermissionDefault, nil, false},
-		{"default with read-only allow list cannot edit", PermissionDefault, ToolNames("Read", "Grep"), false},
-		{"default with an edit tool in the allow list can edit", PermissionDefault, ToolNames("Read", "Edit"), true},
+		{"edit mode can edit", PermissionAcceptEdits, nil, false, true},
+		{"bypass mode can edit", PermissionBypass, nil, false, true},
+		{"explore mode is read-only", PermissionExplore, nil, false, false},
+		{"default mode alone cannot edit", PermissionDefault, nil, false, false},
+		{"default with read-only allow list cannot edit", PermissionDefault, ToolNames("Read", "Grep"), false, false},
+		{"default with an edit tool in the allow list can edit", PermissionDefault, ToolNames("Read", "Edit"), false, true},
+		{"interactive default can ask to edit", PermissionDefault, nil, true, true},
+		{"interactive readonly cannot edit", PermissionExplore, nil, true, false},
+		{"interactive whitelist stays readonly", PermissionDefault, ToolNames("Read"), true, false},
 	}
 	for _, tc := range cases {
-		if got := canEditWorkspace(tc.mode, tc.allow); got != tc.want {
+		if got := canEditWorkspace(tc.mode, tc.allow, tc.canPrompt); got != tc.want {
 			t.Errorf("%s: canEditWorkspace(%q, %v) = %v, want %v", tc.name, tc.mode, tc.allow.Names(), got, tc.want)
 		}
 	}
@@ -522,7 +546,7 @@ func TestExploreModeFiltersMutatingToolSchemas(t *testing.T) {
 
 	allowedBash := ToolList{{Name: "Bash", Pattern: "git diff*"}}
 
-	got := filterSchemasForPermission(schemas, PermissionExplore, allowedBash)
+	got := filterSchemasForPermission(schemas, PermissionExplore, allowedBash, false)
 	want := []core.ToolSchema{{Name: "Bash"}}
 	if !slices.Equal(got, want) {
 		t.Fatalf("filtered schemas = %+v, want %+v", got, want)
@@ -530,7 +554,7 @@ func TestExploreModeFiltersMutatingToolSchemas(t *testing.T) {
 
 	// Bash stays visible without an allow list: read-only invocations are
 	// explore mode's search tool. Write is still filtered out.
-	got = filterSchemasForPermission(schemas, PermissionExplore, nil)
+	got = filterSchemasForPermission(schemas, PermissionExplore, nil, false)
 	want = []core.ToolSchema{{Name: "Read"}, {Name: "Bash"}, {Name: "WebSearch"}}
 	if !slices.Equal(got, want) {
 		t.Fatalf("filtered schemas without git diff = %+v, want %+v", got, want)
@@ -539,13 +563,13 @@ func TestExploreModeFiltersMutatingToolSchemas(t *testing.T) {
 	// Explore remains read-only even when a custom definition over-requests
 	// mutating schemas. Bash stays visible because each call is classified.
 	overbroad := ToolNames("Read", "Write", "Edit", "Bash")
-	got = filterSchemasForPermission(schemas, PermissionExplore, overbroad)
+	got = filterSchemasForPermission(schemas, PermissionExplore, overbroad, false)
 	want = []core.ToolSchema{{Name: "Read"}, {Name: "Bash"}}
 	if !slices.Equal(got, want) {
 		t.Fatalf("filtered overbroad explore schemas = %+v, want %+v", got, want)
 	}
 
-	got = filterSchemasForPermission(schemas, PermissionExplore, ToolNames("Write"))
+	got = filterSchemasForPermission(schemas, PermissionExplore, ToolNames("Write"), false)
 	if len(got) != 0 {
 		t.Fatalf("write-only explore schema = %+v, want none", got)
 	}
@@ -596,6 +620,27 @@ func TestExploreModeAllowsOnlyGitDiffBash(t *testing.T) {
 	allow, _ = unlisted(context.Background(), "Bash", map[string]any{"command": "go build ./..."})
 	if allow {
 		t.Fatal("mutating bash allowed in explore mode without agent permission")
+	}
+}
+
+func TestExploreModeBlocksCompoundOutputRedirects(t *testing.T) {
+	for _, allowTools := range []ToolList{nil, ToolNames("Bash")} {
+		check := subagentPermissionFunc(PermissionExplore, allowTools, nil)
+		for _, tc := range []struct {
+			command string
+			allowed bool
+		}{
+			{"{ cat example.go; } > review-copy.go", false},
+			{"(cat example.go) >> review-copy.go", false},
+			{"{ (cat example.go); } > review-copy.go", false},
+			{"{ cat example.go; }", true},
+			{"{ cat example.go; } > /dev/null", true},
+		} {
+			got, reason := check(context.Background(), tool.ToolBash, map[string]any{"command": tc.command})
+			if got != tc.allowed {
+				t.Fatalf("explore Bash(%q), allow_tools=%v: allowed=%v, want %v (reason=%q)", tc.command, allowTools, got, tc.allowed, reason)
+			}
+		}
 	}
 }
 
@@ -687,7 +732,7 @@ func TestAcceptEditsModeFiltersApprovalOnlyToolSchemas(t *testing.T) {
 	// Bash stays visible (read-only invocations auto-permit). Agent never
 	// reaches this filter for workers — it is parent-only at the tool.Set
 	// level.
-	got := filterSchemasForPermission(schemas, PermissionAcceptEdits, nil)
+	got := filterSchemasForPermission(schemas, PermissionAcceptEdits, nil, false)
 	want := []core.ToolSchema{{Name: "Read"}, {Name: "Edit"}, {Name: "Write"}, {Name: "Bash"}}
 	if !slices.Equal(got, want) {
 		t.Fatalf("filtered schemas = %+v, want %+v", got, want)
@@ -737,19 +782,19 @@ func TestResolveAgentConfigUsesUnnamedAndNamedDefinitions(t *testing.T) {
 	Default().Register(named)
 	Default().Register(literalSubagent)
 
-	unnamed, ok := resolveAgentConfig("")
+	unnamed, ok := resolveAgentConfigFrom(Default(), "")
 	if !ok || unnamed.Name != "" {
 		t.Fatalf("unnamed config = %#v, %v; want empty name", unnamed, ok)
 	}
-	resolved, ok := resolveAgentConfig("reviewer")
+	resolved, ok := resolveAgentConfigFrom(Default(), "reviewer")
 	if !ok || resolved != named {
 		t.Fatalf("named config = %#v, %v; want registered config", resolved, ok)
 	}
-	resolved, ok = resolveAgentConfig("subagent")
+	resolved, ok = resolveAgentConfigFrom(Default(), "subagent")
 	if !ok || resolved != literalSubagent {
 		t.Fatalf("explicit subagent config = %#v, %v; want registered config", resolved, ok)
 	}
-	resolved, ok = resolveAgentConfig("missing")
+	resolved, ok = resolveAgentConfigFrom(Default(), "missing")
 	if !ok {
 		t.Fatal("unknown agent name should resolve through the base template")
 	}
@@ -771,10 +816,10 @@ func TestResolveAgentConfigRejectsDisabledDefinition(t *testing.T) {
 	if err := registry.InitStores(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	if err := registry.SetEnabled("reviewer", false, false); err != nil {
+	if err := registry.SetEnabled("reviewer", false, setting.ScopeProject); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := resolveAgentConfig("reviewer"); ok {
+	if _, ok := resolveAgentConfigFrom(Default(), "reviewer"); ok {
 		t.Fatal("disabled agent should not resolve")
 	}
 }
@@ -898,18 +943,16 @@ func TestValidateRequestRejectsInjectedBypassMode(t *testing.T) {
 	}
 }
 
-func TestParentPermissionModeGetterUsesLiveSessionSnapshot(t *testing.T) {
-	permissions := setting.NewSessionPermissions()
+func TestParentPermissionModeGetterIsReadPerRequest(t *testing.T) {
+	parent := PermissionDefault
 	executor := &Executor{}
-	executor.SetParentPermissionMode(func() PermissionMode {
-		return PermissionModeFromOperationMode(permissions.Snapshot().Mode)
-	})
+	executor.SetParentPermissionMode(func() PermissionMode { return parent })
 	config := baseAgentConfig()
 
 	if got := executor.requestPermissionMode(config, tool.AgentExecRequest{Mode: "default"}); got != PermissionDefault {
 		t.Fatalf("initial inherited mode = %q, want default", got)
 	}
-	permissions.SetMode(setting.ModeBypassPermissions)
+	parent = PermissionBypass
 	if got := executor.requestPermissionMode(config, tool.AgentExecRequest{Mode: "default"}); got != PermissionBypass {
 		t.Fatalf("updated inherited mode = %q, want bypass", got)
 	}
@@ -918,17 +961,8 @@ func TestParentPermissionModeGetterUsesLiveSessionSnapshot(t *testing.T) {
 	}
 }
 
-func TestPermissionModeFromOperationMode(t *testing.T) {
-	if got := PermissionModeFromOperationMode(setting.ModeBypassPermissions); got != PermissionBypass {
-		t.Fatalf("bypass parent maps to %q", got)
-	}
-	if got := PermissionModeFromOperationMode(setting.ModeAutoPilot); got != PermissionAcceptEdits {
-		t.Fatalf("autopilot parent maps to %q", got)
-	}
-}
-
 func TestUnnamedAgentUses500Steps(t *testing.T) {
-	config, ok := resolveAgentConfig("")
+	config, ok := resolveAgentConfigFrom(Default(), "")
 	if !ok {
 		t.Fatal("unnamed agent config not found")
 	}
@@ -944,56 +978,53 @@ func TestUnnamedAgentUses500Steps(t *testing.T) {
 }
 
 func TestPersistSubagentSessionUsesSessionStore(t *testing.T) {
-	store := &stubSubagentSessionStore{}
-	executor := &Executor{
-		cwd:             "/tmp/project",
-		sessionStore:    store,
-		parentSessionID: "parent-1",
+	store, parent := continuationSessions(t, "parent-1")
+	cwd := t.TempDir()
+	driver := aitest.New(aitest.Says("hello"))
+	executor := NewExecutor(continuationProvider{driver}, cwd, "test-model", nil)
+	bindContinuationSessions(t, executor, store, parent)
+	result, err := executor.Run(context.Background(), tool.AgentExecRequest{Prompt: "Inspect code", ParentToolCallID: "inspect-call"})
+	if err != nil || result == nil || !result.Success {
+		t.Fatalf("execution: %+v, %v", result, err)
 	}
-
-	sessionID, transcriptPath := executor.persistSubagentSession("General", "test-model", "Inspect code", []core.Message{
-		{Role: core.RoleUser, Content: "hello"},
-	})
-
-	if sessionID != "agent-1" {
-		t.Fatalf("sessionID = %q, want %q", sessionID, "agent-1")
+	t.Cleanup(func() { task.Default().Remove(result.Identity.ID) })
+	if result.AgentID == "" || result.Identity.SessionID != result.AgentID {
+		t.Fatalf("missing persisted session identity: %+v", result)
 	}
-	if transcriptPath != "/tmp/transcripts/agent-1.jsonl" {
-		t.Fatalf("transcriptPath = %q", transcriptPath)
+	projection, err := store.Read(context.Background(), result.AgentID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if store.saveParentID != "parent-1" || store.saveTitle != "Inspect code" || store.saveModelID != "test-model" || store.saveCwd != "/tmp/project" {
-		t.Fatalf("unexpected save args: %+v", store)
+	identity := projection.Identity()
+	if identity.Parent == nil || identity.Parent.Session != parent.ID() || identity.Parent.CallID != "inspect-call" || identity.InitialCWD != cwd {
+		t.Fatalf("unexpected native identity: %+v", identity)
 	}
-	if len(store.saveMessages) != 1 || store.saveMessages[0].Content != "hello" {
-		t.Fatalf("unexpected saved messages: %+v", store.saveMessages)
+	config := projection.Config()
+	if config.Model == nil || *config.Model != "test-model" {
+		t.Fatalf("unexpected native model: %+v", config)
+	}
+	var user, assistant bool
+	for _, message := range projection.Messages() {
+		user = user || message.Role == ai.RoleUser && message.Text() == "Inspect code"
+		assistant = assistant || message.Role == ai.RoleAssistant && message.Text() == "hello"
+	}
+	if !user || !assistant {
+		t.Fatalf("native conversation not persisted: %+v", projection.Messages())
+	}
+	// The returned ID must reopen the real committed writer, not a synthetic path.
+	child, err := store.Open(context.Background(), result.AgentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	if _, err := os.Stat(child.Path()); err != nil {
+		t.Fatalf("native transcript is unavailable: %v", err)
 	}
 }
 
-// stubLLM is a minimal core.LLM for tests that don't call inference.
-type stubLLM struct{}
-
-func (s *stubLLM) Infer(_ context.Context, _ core.InferRequest) (<-chan core.Chunk, error) {
-	ch := make(chan core.Chunk)
-	close(ch)
-	return ch, nil
-}
-func (s *stubLLM) InputLimit() int { return 0 }
-
-// stubSystem is a minimal core.System for tests.
-type stubSystem struct{}
-
-func (s *stubSystem) Prompt() string                        { return "" }
-func (s *stubSystem) Use(_ core.Section, _ string)          {}
-func (s *stubSystem) Drop(_, _ string)                      {}
-func (s *stubSystem) Refresh(_, _ string)                   {}
-func (s *stubSystem) Sections() []core.Section              { return nil }
-func (s *stubSystem) SetObserver(_ func(core.SystemChange)) {}
-
-// TestBuildUnfinishedAgentResultPreservesFailedRun covers the other way a run
-// ends early. A cancelled run was already preserved; a run that died on an
-// inference failure was not, because ThinkAct returned no Result at all — so
-// Run fell through to the bare-error path and persistSubagentSession never
-// ran, losing the transcript of everything the agent had done.
+// TestBuildUnfinishedAgentResultPreservesFailedRun checks that an inference
+// failure retains partial output and its underlying error for task inspection.
+// Native transcript durability is covered by the session-backed execution tests.
 func TestBuildUnfinishedAgentResultPreservesFailedRun(t *testing.T) {
 	executor := &Executor{}
 	run := &preparedRun{
@@ -1004,7 +1035,7 @@ func TestBuildUnfinishedAgentResultPreservesFailedRun(t *testing.T) {
 
 	result := executor.buildUnfinishedAgentResult(run, &core.Result{
 		Content:    "partial",
-		Messages:   []core.Message{{Role: core.RoleAssistant, Content: "partial"}},
+		Messages:   []core.Message{{Role: ai.RoleAssistant, Content: ai.TextContent("partial")}},
 		Steps:      8,
 		StopReason: core.StopError,
 		StopDetail: "provider unavailable",
@@ -1042,4 +1073,54 @@ func TestBuildUnfinishedAgentResultRejectsCompletedRun(t *testing.T) {
 	if got := executor.buildUnfinishedAgentResult(run, nil); got != nil {
 		t.Fatalf("nil Result treated as unfinished: %#v", got)
 	}
+}
+
+// Every mode a session can be in maps to the subagent mode that keeps its
+// posture, and back again through operationMode.
+func TestInheritedPermissionModeRoundTripsSessionModes(t *testing.T) {
+	cases := map[setting.OperationMode]setting.OperationMode{
+		setting.ModeNormal:            setting.ModeNormal,
+		setting.ModeAutoAccept:        setting.ModeAutoAccept,
+		setting.ModeAutoPilot:         setting.ModeAutoAccept,
+		setting.ModeBypassPermissions: setting.ModeBypassPermissions,
+		setting.ModeDontAsk:           setting.ModeDontAsk,
+		setting.ModeReadOnly:          setting.ModeReadOnly,
+	}
+	for session, want := range cases {
+		if got := operationMode(InheritedPermissionMode(session)); got != want {
+			t.Errorf("session %v: subagent runs as %v, want %v", session, got, want)
+		}
+	}
+}
+
+// formatToolActivity creates an activity line for a tool call in ToolName(args) format.
+func formatToolActivity(toolName string, params map[string]any) string {
+	return formatToolActivityLimit(toolName, params, 60)
+}
+
+// subagentPermissionFunc returns the subagent permission gate. The pipeline
+// matches docs/concepts/permission-model.md: deny_tools, circuit breaker,
+// confirmation tiers, allow_tools, mode default. Ordinary Prompt decisions use
+// the configured UI responder, or fail closed when none is available. bypassPermissions skips the
+// confirmation tiers — only the root/home-removal circuit breaker holds in
+// every mode.
+//
+// One communication carve-out sits between deny and allow_tools: for a
+// mode-gated worker (no explicit allow_tools list) SendMessage is permitted in
+// every mode, so even a read-only or default worker can report to main or
+// answer a peer — it only moves text between agents and never touches the
+// workspace. deny_tools still blocks it, and an explicit allow_tools list is
+// honored as written (leave SendMessage out to silence a worker). Spawning is
+// not gated here: the Agent tool is parent-only, so workers never see it — the
+// agent model is flat.
+func subagentPermissionFunc(mode PermissionMode, allowRules, denyRules ToolList) perm.PermissionFunc {
+	return subagentPermissionFuncWithPrompt(mode, allowRules, denyRules, nil)
+}
+
+func ToolNames(names ...string) ToolList {
+	tools := make(ToolList, 0, len(names))
+	for _, name := range names {
+		tools = append(tools, ToolRule{Name: name})
+	}
+	return tools
 }

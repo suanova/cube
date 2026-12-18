@@ -2,7 +2,7 @@ name: Upstream Sync
 
 on:
   schedule:
-    - cron: '0 22 * * 0'    # every Monday at 6am UTC
+    - cron: '0 22 * * 0'    # Sunday at 22:00 UTC
   workflow_dispatch:         # trigger manually to test
 
 permissions:

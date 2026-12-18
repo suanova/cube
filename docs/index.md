@@ -1,62 +1,24 @@
-# Documentation Index
+# Documentation
 
-This directory is the durable knowledge base for Cube. Keep `README.md`
-concise, use `AGENTS.md` as the short navigation map, and put lasting
-explanations here.
+New to Cube? Follow [Getting started](guides/getting-started.md) to install it and run your first session.
 
-## Primary Entrypoints
+| What do you want to do? | Start here |
+|---|---|
+| Find out what Cube can do | [Feature overview](features.md) · [中文功能清单](features.zh.md) |
+| See a feature in use | [Upstream San feature stories in English and Chinese](blogs/index.md) |
+| Configure or extend Cube | [Guides](guides/index.md), including [configuration](guides/configuration.md) and [slash commands](guides/slash-commands.md) |
+| Understand how Cube works | [Concepts](concepts/index.md), including [context management](concepts/context-management.md) and [permissions](concepts/permission-model.md) |
+| Find the implementation | [Package map](packages/package-map.md) and [package documentation](packages/index.md) |
+| Build, test, or release | [Development setup](operations/development.md) and [operations](operations/index.md) |
 
-- `../README.md` — product overview, installation, usage.
-- `../AGENTS.md` — short agent and contributor navigation guide.
-- `concepts/architecture.md` — system-level overview and primitives.
-- `packages/index.md` — per-package design pages (grouped by layer).
-- `concepts/index.md` · `guides/index.md` · `reference/index.md` ·
-  `operations/index.md` — each category's own index.
+## Maintaining these docs
 
-## By Reader Goal
+Keep README focused on the product and quick start. Update feature and package
+docs alongside code changes; update the package map and dependency rules when
+ownership or layers change. Organize the feature overview by capability. Link to
+`blogs/` for a reader's introduction, `features/` for feature-specific details,
+and `concepts/` for explanations shared by several features. Label proposed
+behavior explicitly so readers can distinguish it from what ships.
 
-- `concepts/architecture.md` — primitives, runtime model, layer model.
-- `concepts/index.md` — cross-cutting concepts that span multiple packages
-  (data flow, rendering, extension model, harness channels, permission
-  model).
-- `packages/index.md` — one page per Go package, grouped by layer; each has
-  a Contract section with the package's public Go interface.
-
-### Look up a fact
-
-- `reference/index.md` — full reference index. Common lookups:
-- `reference/slash-commands.md` — all slash commands.
-- `reference/configuration.md` — config files and field reference.
-- `reference/dependency-rules.md` — layer / import rules.
-- `reference/package-map.md` — package-to-layer assignment.
-- `reference/claude-permission-compat.md` — Claude-Code-compatible
-  permission rule syntax.
-- `reference/token-limits.md`, `reference/cost-tracking.md`,
-  `reference/cli-startup.md`, `reference/loop.md`,
-  `reference/file-naming.md`, `reference/minmax-provider.md`.
-
-- `guides/index.md` — task how-tos: getting started, the inspector, explore
-  mode, and writing skills / subagents / plugins / providers.
-- `operations/index.md` — build, test, release, troubleshoot, benchmark, and
-  the small-footprint rationale.
-
-### Know why a decision was made
-
-- `design/principles.md` — engineering principles for structure and docs.
-- `design/decisions/` — architecture decision records (ADRs).
-
-## Work-in-Progress Plans
-
-Plans live at the repo root under `notes/` (not in `docs/`):
-
-- `notes/active/` — active restructuring or feature plans.
-- `notes/completed/` — completed plans kept for historical context.
-- `notes/tech-debt.md` — known structural debt and follow-up candidates.
-
-## Update Policy
-
-When code changes, update the relevant package page in `packages/` in the
-same pull request. When a new top-level package is added or a package
-moves, update `reference/package-map.md` and `reference/dependency-rules.md`
-together. New cross-cutting concept ⇒ a page in `concepts/`. New decision
-⇒ an ADR in `design/decisions/`.
+Work plans belong in `notes/active/` and `notes/completed/`, not in the user-facing
+documentation. Known follow-ups live in `notes/tech-debt.md`.

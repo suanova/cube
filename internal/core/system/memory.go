@@ -9,41 +9,106 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/genai-io/san/internal/confdir"
-	"github.com/genai-io/san/internal/log"
+	"github.com/genai-io/san/internal/infra/confdir"
+	"github.com/genai-io/san/internal/infra/log"
 	"go.uber.org/zap"
 )
 
 const (
 	maxImportDepth = 5
 
-	// AutoMemoryIndexName is the index file of the agent-written auto-memory
-	// store. Topic files (loaded on demand by the agent) live beside it.
-	AutoMemoryIndexName = "MEMORY.md"
+	// InstructionFile is the industry-standard agent instruction file
+	// (https://agents.md). San reads it at the user level and at every
+	// directory from the project root down to the working directory.
+	InstructionFile = "AGENTS.md"
 
-	// autoMemoryByteCap bounds how much of the auto-memory index is injected at
-	// session start, mirroring Claude Code's index cap. Topic files are never
-	// injected — the agent reads them on demand.
-	autoMemoryByteCap = 25 * 1024
+	// LocalInstructionFile holds project instructions that stay out of git.
+	LocalInstructionFile = "AGENTS.local.md"
+
+	// instructionsByteCap bounds the combined size of the instruction files
+	// injected at session start, matching Codex's 32 KiB project_doc_max_bytes
+	// so a deep directory chain cannot crowd out the conversation.
+	instructionsByteCap = 32 * 1024
+
+	// AutoMemoryIndexName is the index file of the agent-written auto-memory
+	// store: one line per memory, each pointing at a topic file beside it.
+	AutoMemoryIndexName = "MEMORY.md"
 )
 
-// AutoMemoryDir is the project-partitioned directory backing the agent-written
-// auto-memory store: ~/.cube/projects/<encoded-cwd>/memory/. It shares the
-// project partitioning used by the session transcript store, so worktrees and
-// subdirectories of one repo resolve to the same store.
-func AutoMemoryDir(cwd string) string {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return filepath.Join(confdir.Dir(cwd), "memory")
-	}
-	return filepath.Join(confdir.Dir(homeDir), "projects", encodeProjectPath(cwd), "memory")
+// MemoryStore is the directory of a repository's Auto Memory. The zero value
+// means Auto Memory is off.
+type MemoryStore string
+
+func (s MemoryStore) Off() bool { return s == "" }
+
+// Contains reports whether path is a Markdown file directly in the store.
+func (s MemoryStore) Contains(path string) bool {
+	return !s.Off() && strings.HasSuffix(path, ".md") && filepath.Dir(filepath.Clean(path)) == string(s)
 }
 
-// encodeProjectPath mirrors internal/session.EncodePath: replaces path
-// separators with "-" so the cwd can stand alone as a subdirectory name.
-// Duplicated (5 lines) to keep core layer-pure rather than importing the
-// session feature package; the two functions must stay in lockstep so
-// memory and transcript stores resolve to the same project partition.
+// Memory is one memory file as the Recall selector sees it.
+type Memory struct {
+	Path        string
+	Description string
+}
+
+// HasNotes reports whether the store contains a regular memory note.
+func (s MemoryStore) HasNotes() bool {
+	if s.Off() {
+		return false
+	}
+	f, err := os.Open(string(s))
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	for {
+		entries, err := f.ReadDir(32)
+		for _, entry := range entries {
+			if isMemoryNote(entry) {
+				return true
+			}
+		}
+		if err != nil {
+			return false
+		}
+	}
+}
+
+func isMemoryNote(entry os.DirEntry) bool {
+	name := entry.Name()
+	return entry.Type().IsRegular() && name != AutoMemoryIndexName && strings.HasSuffix(name, ".md")
+}
+
+// FrontmatterField returns key's value from content's leading frontmatter.
+func FrontmatterField(content, key string) string {
+	fm, ok := strings.CutPrefix(content, "---\n")
+	if !ok {
+		return ""
+	}
+	fm, _, _ = strings.Cut(fm, "\n---")
+	for line := range strings.SplitSeq(fm, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), key+":"); ok {
+			return strings.Trim(strings.TrimSpace(v), `"'`)
+		}
+	}
+	return ""
+}
+
+// AutoMemoryDir is the default store for cwd's repository:
+// ~/.san/projects/<encoded-repo-root>/memory/. Subdirectories and linked
+// worktrees of one repository share it.
+func AutoMemoryDir(cwd string) string {
+	repo := confdir.MainRepoRoot(cwd)
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return filepath.Join(confdir.Dir(repo), "memory")
+	}
+	return filepath.Join(confdir.Dir(homeDir), "projects", encodeProjectPath(repo), "memory")
+}
+
+// encodeProjectPath replaces path separators with "-" so a path can stand
+// alone as a subdirectory name (same scheme as internal/session.EncodePath).
 func encodeProjectPath(path string) string {
 	path = strings.TrimRight(path, "/")
 	if runtime.GOOS == "windows" {
@@ -51,56 +116,6 @@ func encodeProjectPath(path string) string {
 		path = strings.ReplaceAll(path, "\\", "-")
 	}
 	return strings.ReplaceAll(path, "/", "-")
-}
-
-// AutoMemoryIndexPath is the auto-memory index file for cwd's project.
-func AutoMemoryIndexPath(cwd string) string {
-	return filepath.Join(AutoMemoryDir(cwd), AutoMemoryIndexName)
-}
-
-// ResolveAutoMemoryDir returns the directory backing the auto-memory store,
-// honoring a user override (the /evolve Memory storage path). An empty override
-// falls back to the project-partitioned default; a "~" prefix expands to the
-// home dir; a relative override resolves against cwd.
-func ResolveAutoMemoryDir(cwd, override string) string {
-	override = strings.TrimSpace(override)
-	if override == "" {
-		return AutoMemoryDir(cwd)
-	}
-	if override == "~" || strings.HasPrefix(override, "~/") {
-		if home, err := os.UserHomeDir(); err == nil {
-			override = filepath.Join(home, strings.TrimPrefix(override, "~"))
-		}
-	}
-	if !filepath.IsAbs(override) {
-		override = filepath.Join(cwd, override)
-	}
-	return override
-}
-
-// LoadAutoMemoryAt reads the agent-written auto-memory index from dir —
-// resolve it with ResolveAutoMemoryDir so a user-configured memory path is
-// honored (the reviewer prompt and the main-agent memory reminder both do).
-// Capped at autoMemoryByteCap. It is a distinct source from LoadMemoryFiles:
-// agent-written memory and user-authored CUBE.md/CLAUDE.md instructions are
-// injected as separate blocks and never mixed. Returns ("", false) when the
-// store is empty or absent. When the index exceeds the cap it is truncated on
-// a line boundary with a marker — topic files are read on demand and never
-// injected.
-func LoadAutoMemoryAt(dir string) (string, bool) {
-	data, err := os.ReadFile(filepath.Join(dir, AutoMemoryIndexName))
-	if err != nil {
-		return "", false
-	}
-	content := strings.TrimSpace(string(data))
-	if content == "" {
-		return "", false
-	}
-	if len(content) > autoMemoryByteCap {
-		content = truncateOnLineBoundary(content, autoMemoryByteCap) +
-			"\n\n<!-- auto-memory truncated; read topic files on demand -->"
-	}
-	return content, true
 }
 
 // truncateOnLineBoundary trims s to at most max bytes, cutting at the last
@@ -124,126 +139,175 @@ type MemoryFile struct {
 	Level   string // "global", "project", or "local"
 }
 
-// LoadInstructions loads user-level and project-level instructions separately.
-func LoadInstructions(cwd string) (user, project string) {
-	files := LoadMemoryFiles(cwd)
-	var userParts, projectParts []string
-	for _, f := range files {
-		switch f.Level {
+// FormatInstructions groups loaded files by scope and labels each source in load order.
+func FormatInstructions(files []MemoryFile) (user, project string) {
+	var userFiles, projectFiles []string
+	for _, file := range files {
+		body := strings.TrimSpace(file.Content)
+		if body == "" {
+			continue
+		}
+		scope := "project instructions"
+		switch file.Level {
 		case "global":
-			userParts = append(userParts, f.Content)
-		case "project", "local":
-			projectParts = append(projectParts, f.Content)
+			scope = "user instructions"
+		case "local":
+			scope = "local project instructions"
+		}
+		text := fmt.Sprintf("Contents of %q (%s):\n\n%s", file.Path, scope, body)
+		if file.Level == "global" {
+			userFiles = append(userFiles, text)
+		} else {
+			projectFiles = append(projectFiles, text)
 		}
 	}
-	return strings.Join(userParts, "\n\n"), strings.Join(projectParts, "\n\n")
+	return strings.Join(userFiles, "\n\n"), strings.Join(projectFiles, "\n\n")
 }
 
-// LoadMemoryFiles loads all memory files with metadata.
-// Returns files in order: global, global rules, project, project rules, local.
+// LoadMemoryFiles loads every instruction file that applies to cwd, in the
+// order they are injected: user-level AGENTS.md, user rules, the project chain
+// from the repository root down to cwd, project rules, then the git-ignored
+// local override. Files closer to cwd are injected last so their instructions
+// win, mirroring the AGENTS.md convention shared by Codex and Cursor.
 func LoadMemoryFiles(cwd string) []MemoryFile {
-	var files []MemoryFile
-	homeDir, _ := os.UserHomeDir()
-	seen := make(map[string]bool)
+	paths := GetAllMemoryPaths(cwd)
+	l := &loader{seen: make(map[string]bool), remaining: instructionsByteCap}
 
-	userDir := confdir.Dir(homeDir)
-	userSources := []string{
-		filepath.Join(userDir, "CUBE.md"),
-		filepath.Join(userDir, "SAN.md"),
-		filepath.Join(homeDir, ".claude", "CLAUDE.md"),
-	}
-	if f := loadMemoryFile(userSources, "global", seen); f != nil {
-		files = append(files, *f)
-	}
+	l.add(preferredInstruction(paths.Global, []string{filepath.Dir(paths.Global)}, false), "global")
+	l.addRulesDirectory(paths.GlobalRules, "global")
 
-	userRulesDir := filepath.Join(userDir, "rules")
-	files = append(files, loadRulesDirectory(userRulesDir, "global", seen)...)
-
-	projectDir := confdir.Dir(cwd)
-	projectSources := []string{
-		filepath.Join(projectDir, "CUBE.md"),
-		filepath.Join(projectDir, "SAN.md"),
-		filepath.Join(cwd, "CUBE.md"),
-		filepath.Join(cwd, "SAN.md"),
-		filepath.Join(cwd, ".claude", "CLAUDE.md"),
-		filepath.Join(cwd, "CLAUDE.md"),
+	for _, path := range paths.Project {
+		dir := filepath.Dir(path)
+		l.add(preferredInstruction(path, []string{confdir.Dir(dir), dir}, false), "project")
 	}
-	if f := loadMemoryFile(projectSources, "project", seen); f != nil {
-		files = append(files, *f)
-	}
+	l.addRulesDirectory(paths.ProjectRules, "project")
 
-	projectRulesDir := filepath.Join(projectDir, "rules")
-	files = append(files, loadRulesDirectory(projectRulesDir, "project", seen)...)
-
-	localSources := []string{
-		filepath.Join(projectDir, "CUBE.local.md"),
-		filepath.Join(projectDir, "SAN.local.md"),
+	root := filepath.Dir(paths.Local)
+	localDirs := []string{confdir.Dir(cwd), cwd}
+	if cwd != root {
+		localDirs = append(localDirs, confdir.Dir(root), root)
 	}
-	if f := loadMemoryFile(localSources, "local", seen); f != nil {
-		files = append(files, *f)
-	}
+	l.add(preferredInstruction(paths.Local, localDirs, true), "local")
 
-	return files
+	return l.files
 }
 
-func loadMemoryFile(sources []string, level string, seen map[string]bool) *MemoryFile {
-	for _, src := range sources {
-		info, err := os.Stat(src)
-		if err != nil {
-			continue
-		}
-		if seen[src] {
-			continue
-		}
-		data, err := os.ReadFile(src)
-		if err != nil {
-			continue
-		}
-		content := strings.TrimSpace(string(data))
-		if content == "" {
-			continue
-		}
-		seen[src] = true
-		content = resolveImports(content, filepath.Dir(src), 0, seen)
-
-		log.Logger().Info("Loaded memory file",
-			zap.String("path", src),
-			zap.Int64("bytes", info.Size()),
-			zap.String("level", level))
-
-		return &MemoryFile{
-			Path:    src,
-			Size:    info.Size(),
-			Content: fmt.Sprintf("<!-- Source: %s -->\n%s", src, content),
-			Level:   level,
+// preferredInstruction keeps AGENTS authoritative and selects at most one
+// legacy file per location in the project chain (or global/local scope).
+func preferredInstruction(primary string, dirs []string, local bool) string {
+	if _, err := os.Stat(primary); !os.IsNotExist(err) {
+		return primary
+	}
+	suffix := ".md"
+	if local {
+		suffix = ".local.md"
+	}
+	for _, name := range []string{"CUBE", "SAN"} {
+		for _, dir := range dirs {
+			path := filepath.Join(dir, name+suffix)
+			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+				return path
+			}
 		}
 	}
-	return nil
+	return primary
 }
 
-func loadRulesDirectory(dir string, level string, seen map[string]bool) []MemoryFile {
-	var files []MemoryFile
+// ProjectRoot returns the repository root at or above cwd, falling back to cwd
+// when cwd is not inside a repository. Instruction discovery starts here.
+func ProjectRoot(cwd string) string {
+	return confdir.RepoRoot(cwd)
+}
+
+// ProjectInstructionChain returns the AGENTS.md path for every directory from
+// the project root down to cwd, root first. Every file in the chain is loaded;
+// the ones nearer cwd are injected last and therefore take precedence.
+func ProjectInstructionChain(cwd string) []string {
+	root := ProjectRoot(cwd)
+	paths := []string{filepath.Join(root, InstructionFile)}
+
+	rel, err := filepath.Rel(root, cwd)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return paths
+	}
+	dir := root
+	for _, segment := range strings.Split(rel, string(filepath.Separator)) {
+		dir = filepath.Join(dir, segment)
+		paths = append(paths, filepath.Join(dir, InstructionFile))
+	}
+	return paths
+}
+
+// loader accumulates instruction files while enforcing the combined byte cap.
+type loader struct {
+	seen      map[string]bool
+	remaining int
+	files     []MemoryFile
+}
+
+// add loads one instruction file, resolves its @imports, and appends it unless
+// the file is missing, empty, already loaded, or the byte cap is exhausted.
+func (l *loader) add(path, level string) {
+	info, err := os.Stat(path)
+	if err != nil || l.seen[path] {
+		return
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	content := strings.TrimSpace(string(data))
+	if content == "" {
+		return
+	}
+	l.seen[path] = true
+	content = resolveImports(content, filepath.Dir(path), 0, l.seen)
+
+	if l.remaining <= 0 {
+		log.Logger().Warn("Skipped instruction file: byte cap reached",
+			zap.String("path", path),
+			zap.Int("cap", instructionsByteCap))
+		return
+	}
+	if len(content) > l.remaining {
+		log.Logger().Warn("Truncated instruction file: byte cap reached",
+			zap.String("path", path),
+			zap.Int("cap", instructionsByteCap))
+		content = truncateOnLineBoundary(content, l.remaining) +
+			"\n\n<!-- instructions truncated: combined 32KB cap reached -->"
+	}
+	l.remaining -= len(content)
+
+	log.Logger().Info("Loaded instruction file",
+		zap.String("path", path),
+		zap.Int64("bytes", info.Size()),
+		zap.String("level", level))
+
+	l.files = append(l.files, MemoryFile{
+		Path:    path,
+		Size:    info.Size(),
+		Content: fmt.Sprintf("<!-- Source: %s -->\n%s", path, content),
+		Level:   level,
+	})
+}
+
+// addRulesDirectory loads every .md file in dir, alphabetically.
+func (l *loader) addRulesDirectory(dir, level string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return files
+		return
 	}
-	var mdFiles []string
+	var paths []string
 	for _, entry := range entries {
-		if entry.IsDir() {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".md") {
 			continue
 		}
-		name := entry.Name()
-		if strings.HasSuffix(strings.ToLower(name), ".md") {
-			mdFiles = append(mdFiles, filepath.Join(dir, name))
-		}
+		paths = append(paths, filepath.Join(dir, entry.Name()))
 	}
-	sort.Strings(mdFiles)
-	for _, path := range mdFiles {
-		if f := loadMemoryFile([]string{path}, level, seen); f != nil {
-			files = append(files, *f)
-		}
+	sort.Strings(paths)
+	for _, path := range paths {
+		l.add(path, level)
 	}
-	return files
 }
 
 // importRe matches @import directives in memory files (e.g., @file.md).
@@ -296,49 +360,49 @@ func resolveImports(content string, basePath string, depth int, seen map[string]
 	})
 }
 
-// MemoryPaths holds categorized memory file paths.
+// MemoryPaths holds the instruction paths San consults, for display and edit.
 type MemoryPaths struct {
-	Global       []string
-	GlobalRules  string
-	Project      []string
-	ProjectRules string
-	Local        []string
+	Global       string   // ~/.san/AGENTS.md
+	GlobalRules  string   // ~/.san/rules/
+	Project      []string // <root>/AGENTS.md ... <cwd>/AGENTS.md, root first
+	ProjectRules string   // <cwd>/.san/rules/
+	Local        string   // <root>/AGENTS.local.md
 }
 
-// GetAllMemoryPaths returns all memory paths organized by category.
+// GetAllMemoryPaths returns all instruction paths organized by category.
 func GetAllMemoryPaths(cwd string) MemoryPaths {
 	homeDir, _ := os.UserHomeDir()
+	userDir := confdir.Dir(homeDir)
 	return MemoryPaths{
-		Global: []string{
-			filepath.Join(confdir.Dir(homeDir), "CUBE.md"),
-			filepath.Join(confdir.Dir(homeDir), "SAN.md"),
-			filepath.Join(homeDir, ".claude", "CLAUDE.md"),
-		},
-		GlobalRules: filepath.Join(confdir.Dir(homeDir), "rules"),
-		Project: []string{
-			filepath.Join(confdir.Dir(cwd), "CUBE.md"),
-			filepath.Join(confdir.Dir(cwd), "SAN.md"),
-			filepath.Join(cwd, "CUBE.md"),
-			filepath.Join(cwd, "SAN.md"),
-			filepath.Join(cwd, ".claude", "CLAUDE.md"),
-			filepath.Join(cwd, "CLAUDE.md"),
-		},
+		Global:       filepath.Join(userDir, InstructionFile),
+		GlobalRules:  filepath.Join(userDir, "rules"),
+		Project:      ProjectInstructionChain(cwd),
 		ProjectRules: filepath.Join(confdir.Dir(cwd), "rules"),
-		Local: []string{
-			filepath.Join(confdir.Dir(cwd), "CUBE.local.md"),
-			filepath.Join(confdir.Dir(cwd), "SAN.local.md"),
-		},
+		Local:        filepath.Join(ProjectRoot(cwd), LocalInstructionFile),
 	}
 }
 
-// FindMemoryFile returns the first existing file path from the given list.
-func FindMemoryFile(paths []string) string {
-	for _, path := range paths {
-		if _, err := os.Stat(path); err == nil {
-			return path
+// FindNearestMemoryFile returns the existing path closest to the working
+// directory -- the last entry of a root-first chain -- since the instructions
+// nearest cwd are the ones that win.
+func FindNearestMemoryFile(paths []string) string {
+	for i := len(paths) - 1; i >= 0; i-- {
+		if _, err := os.Stat(paths[i]); err == nil {
+			return paths[i]
 		}
 	}
 	return ""
+}
+
+// ExistingMemoryFiles returns the paths that exist, preserving chain order.
+func ExistingMemoryFiles(paths []string) []string {
+	var found []string
+	for _, path := range paths {
+		if _, err := os.Stat(path); err == nil {
+			found = append(found, path)
+		}
+	}
+	return found
 }
 
 // ListRulesFiles returns all .md files in a rules directory.
@@ -359,24 +423,4 @@ func ListRulesFiles(rulesDir string) []string {
 	}
 	sort.Strings(files)
 	return files
-}
-
-// GetFileSize returns the size of a file in bytes, or 0 if not found.
-func GetFileSize(path string) int64 {
-	info, err := os.Stat(path)
-	if err != nil {
-		return 0
-	}
-	return info.Size()
-}
-
-// FormatFileSize formats a file size for display.
-func FormatFileSize(size int64) string {
-	if size >= 1024*1024 {
-		return fmt.Sprintf("%.1fMB", float64(size)/(1024*1024))
-	}
-	if size >= 1024 {
-		return fmt.Sprintf("%.1fKB", float64(size)/1024)
-	}
-	return fmt.Sprintf("%dB", size)
 }

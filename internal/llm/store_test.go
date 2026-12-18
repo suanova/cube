@@ -2,7 +2,7 @@ package llm
 
 import "testing"
 
-func TestStore_PersistsConnectionsCurrentModelSearchProviderAndTokenLimits(t *testing.T) {
+func TestStore_PersistsConnectionsCurrentModelSearchProviderAndContextLimits(t *testing.T) {
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 
@@ -20,8 +20,8 @@ func TestStore_PersistsConnectionsCurrentModelSearchProviderAndTokenLimits(t *te
 	if err := store.SetSearchProvider("brave"); err != nil {
 		t.Fatalf("SetSearchProvider() error = %v", err)
 	}
-	if err := store.SetTokenLimit("gpt-5", 200000, 32000); err != nil {
-		t.Fatalf("SetTokenLimit() error = %v", err)
+	if err := store.SetContextLimit("gpt-5", 200000, 32000); err != nil {
+		t.Fatalf("SetContextLimit() error = %v", err)
 	}
 
 	reloaded, err := NewStore()
@@ -32,14 +32,14 @@ func TestStore_PersistsConnectionsCurrentModelSearchProviderAndTokenLimits(t *te
 	if !reloaded.IsConnected(OpenAI, AuthAPIKey) {
 		t.Fatal("expected OpenAI API key connection to persist")
 	}
-	current := reloaded.GetCurrentModel()
+	current := reloaded.CurrentModel()
 	if current == nil || current.ModelID != "gpt-5" || current.Provider != OpenAI || current.AuthMethod != AuthAPIKey {
 		t.Fatalf("unexpected current model after reload: %#v", current)
 	}
-	if reloaded.GetSearchProvider() != "brave" {
-		t.Fatalf("search provider = %q, want %q", reloaded.GetSearchProvider(), "brave")
+	if reloaded.SearchProvider() != "brave" {
+		t.Fatalf("search provider = %q, want %q", reloaded.SearchProvider(), "brave")
 	}
-	in, out, ok := reloaded.GetTokenLimit("gpt-5")
+	in, out, ok := reloaded.ContextLimit("gpt-5")
 	if !ok || in != 200000 || out != 32000 {
 		t.Fatalf("unexpected token limit after reload: in=%d out=%d ok=%v", in, out, ok)
 	}
@@ -73,7 +73,7 @@ func TestStore_ReloadPicksUpAnotherInstancesWrites(t *testing.T) {
 		t.Fatalf("NewStore(selector) error = %v", err)
 	}
 	if err := selector.CacheModels(Moonshot, AuthAPIKey, []ModelInfo{
-		{ID: "kimi-k2", Name: "kimi-k2", DisplayName: "Kimi K2", InputTokenLimit: 256_000, OutputTokenLimit: 16_384},
+		{ID: "kimi-k2", Name: "kimi-k2", DisplayName: "Kimi K2", ContextWindow: 256_000, MaxOutput: 16_384},
 	}); err != nil {
 		t.Fatalf("CacheModels() error = %v", err)
 	}
@@ -97,7 +97,7 @@ func TestStore_ReloadPicksUpAnotherInstancesWrites(t *testing.T) {
 	if in != 256_000 || out != 16_384 {
 		t.Fatalf("CachedModelLimitsForProvider after reload = (%d, %d), want (256000, 16384)", in, out)
 	}
-	if cur := shared.GetCurrentModel(); cur == nil || cur.ModelID != "kimi-k2" {
+	if cur := shared.CurrentModel(); cur == nil || cur.ModelID != "kimi-k2" {
 		t.Fatalf("GetCurrentModel after reload = %#v, want kimi-k2", cur)
 	}
 }
@@ -115,7 +115,7 @@ func TestStore_ReloadMissingFileIsNoError(t *testing.T) {
 	}
 }
 
-func TestStore_SetTokenLimitUpdatesCachedModelCopy(t *testing.T) {
+func TestStore_SetContextLimitLeavesCacheAlone(t *testing.T) {
 	tmpHome := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 
@@ -132,27 +132,29 @@ func TestStore_SetTokenLimitUpdatesCachedModelCopy(t *testing.T) {
 		t.Fatalf("CacheModels() error = %v", err)
 	}
 
-	cachedBefore, ok := store.GetCachedModels(OpenAI, AuthAPIKey)
+	cachedBefore, ok := store.CachedModels(OpenAI, AuthAPIKey)
 	if !ok {
 		t.Fatal("expected cached models")
 	}
 
-	if err := store.SetTokenLimit("gpt-5", 256000, 64000); err != nil {
-		t.Fatalf("SetTokenLimit() error = %v", err)
+	if err := store.SetContextLimit("gpt-5", 256000, 64000); err != nil {
+		t.Fatalf("SetContextLimit() error = %v", err)
 	}
 
-	cachedAfter, ok := store.GetCachedModels(OpenAI, AuthAPIKey)
+	cachedAfter, ok := store.CachedModels(OpenAI, AuthAPIKey)
 	if !ok {
 		t.Fatal("expected cached models after override")
 	}
-	if cachedAfter[0].InputTokenLimit != 256000 || cachedAfter[0].OutputTokenLimit != 64000 {
-		t.Fatalf("expected cached override applied, got %#v", cachedAfter[0])
+	// The override lives beside the cache, not in it, so clearing it restores
+	// what the provider said.
+	if cachedAfter[0].ContextWindow != 0 || cachedBefore[0].ContextWindow != 0 {
+		t.Fatalf("expected the cache left alone, got %#v", cachedAfter[0])
 	}
-	if cachedAfter[1].InputTokenLimit != 0 || cachedAfter[1].OutputTokenLimit != 0 {
-		t.Fatalf("expected unrelated model unchanged, got %#v", cachedAfter[1])
+	if in, out, ok := store.ContextLimit("gpt-5"); !ok || in != 256000 || out != 64000 {
+		t.Fatalf("GetTokenLimit() = (%d, %d, %v), want (256000, 64000, true)", in, out, ok)
 	}
-	if cachedBefore[0].InputTokenLimit != 0 || cachedBefore[0].OutputTokenLimit != 0 {
-		t.Fatalf("expected previously returned cached slice to remain unchanged, got %#v", cachedBefore[0])
+	if got := store.EffectiveContextWindow(OpenAI, AuthAPIKey, "gpt-5"); got != 256000 {
+		t.Fatalf("EffectiveContextWindow() = %d, want the 256000 override", got)
 	}
 }
 
@@ -206,6 +208,29 @@ func TestStore_CachedModelDisplayNamePrefersRealNameAndIsStable(t *testing.T) {
 	}
 }
 
+func TestStore_CachedModelDisplayNameResolvesConflictingAliases(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	store, err := NewStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for auth, name := range map[AuthMethod]string{
+		AuthAPIKey:       "GPT-6.1 Sol",
+		AuthSubscription: "GPT-6.1-Sol",
+	} {
+		if err := store.CacheModels(OpenAI, auth, []ModelInfo{{
+			ID: "gpt-6.1-sol", Name: name, DisplayName: name,
+		}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := range 1000 {
+		if got := store.CachedModelDisplayName("gpt-6.1-sol"); got != "GPT-6.1 Sol" {
+			t.Fatalf("render %d: model name = %q, want stable GPT-6.1 Sol", i, got)
+		}
+	}
+}
+
 // A model can be cached under several provider keys where only some report a
 // context window: an aggregator echoes the ID with no limit, while the native
 // provider knows the real one. CachedModelLimits must prefer the known window
@@ -226,7 +251,7 @@ func TestStore_CachedModelLimitsPrefersKnownWindow(t *testing.T) {
 		t.Fatalf("CacheModels(alibaba) error = %v", err)
 	}
 	if err := store.CacheModels(DeepSeek, AuthAPIKey, []ModelInfo{
-		{ID: "deepseek-v4-pro", InputTokenLimit: 1_000_000, OutputTokenLimit: 384_000},
+		{ID: "deepseek-v4-pro", ContextWindow: 1_000_000, MaxOutput: 384_000},
 	}); err != nil {
 		t.Fatalf("CacheModels(deepseek) error = %v", err)
 	}
@@ -258,12 +283,12 @@ func TestStore_CachedModelLimitsPrefersLargestWindow(t *testing.T) {
 	}
 
 	if err := store.CacheModels(OpenAI, AuthSubscription, []ModelInfo{
-		{ID: "gpt-5.5", InputTokenLimit: 272_000, OutputTokenLimit: 16_384},
+		{ID: "gpt-5.5", ContextWindow: 272_000, MaxOutput: 16_384},
 	}); err != nil {
 		t.Fatalf("CacheModels(subscription) error = %v", err)
 	}
 	if err := store.CacheModels(OpenAI, AuthAPIKey, []ModelInfo{
-		{ID: "gpt-5.5", InputTokenLimit: 400_000, OutputTokenLimit: 16_384},
+		{ID: "gpt-5.5", ContextWindow: 400_000, MaxOutput: 16_384},
 	}); err != nil {
 		t.Fatalf("CacheModels(api_key) error = %v", err)
 	}
@@ -289,23 +314,23 @@ func TestStore_CachedModelLimitsForProvider(t *testing.T) {
 	}
 
 	if err := store.CacheModels(OpenAI, AuthAPIKey, []ModelInfo{
-		{ID: "gpt-5.5", InputTokenLimit: 400_000, OutputTokenLimit: 16_384},
+		{ID: "gpt-5.5", ContextWindow: 400_000, MaxOutput: 16_384},
 	}); err != nil {
 		t.Fatalf("CacheModels(api_key) error = %v", err)
 	}
 	if err := store.CacheModels(OpenAI, AuthSubscription, []ModelInfo{
-		{ID: "gpt-5.5", InputTokenLimit: 272_000, OutputTokenLimit: 16_384},
+		{ID: "gpt-5.5", ContextWindow: 272_000, MaxOutput: 16_384},
 	}); err != nil {
 		t.Fatalf("CacheModels(subscription) error = %v", err)
 	}
 
 	// Backdate the subscription cache well past the TTL to reproduce the bug.
-	key := makemodelCacheKey(OpenAI, AuthSubscription)
+	key := providerKey(OpenAI, AuthSubscription)
 	cache := store.data.Models[key]
 	cache.CachedAt = cache.CachedAt.Add(-2 * modelCacheTTL)
 	store.data.Models[key] = cache
 
-	if in, ok := store.GetCachedModels(OpenAI, AuthSubscription); ok {
+	if in, ok := store.CachedModels(OpenAI, AuthSubscription); ok {
 		t.Fatalf("expected subscription cache to be expired, got %v", in)
 	}
 
@@ -319,5 +344,17 @@ func TestStore_CachedModelLimitsForProvider(t *testing.T) {
 	// An unknown provider/auth pair reports no window.
 	if in, out := store.CachedModelLimitsForProvider(OpenAI, AuthMethod("none"), "gpt-5.5"); in != 0 || out != 0 {
 		t.Fatalf("CachedModelLimitsForProvider(none) = (%d, %d), want (0, 0)", in, out)
+	}
+
+	// EffectiveMaxOutput mirrors EffectiveContextWindow: falls back across
+	// cached providers when auth is blank, and honors SetContextLimit overrides.
+	if got := store.EffectiveMaxOutput(OpenAI, "", "gpt-5.5"); got != 16_384 {
+		t.Fatalf("EffectiveMaxOutput(blank auth) = %d, want 16384", got)
+	}
+	if err := store.SetContextLimit("gpt-5.5", 400_000, 32_000); err != nil {
+		t.Fatalf("SetContextLimit error = %v", err)
+	}
+	if got := store.EffectiveMaxOutput(OpenAI, AuthAPIKey, "gpt-5.5"); got != 32_000 {
+		t.Fatalf("EffectiveMaxOutput(override) = %d, want 32000", got)
 	}
 }

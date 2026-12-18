@@ -1,6 +1,31 @@
 package perm
 
-import "context"
+import (
+	"context"
+	"encoding/json"
+)
+
+// Resolution is the final authorization verdict, independent of audit storage.
+type Resolution struct {
+	CallID   string
+	Decision string // allow, deny, or cancelled
+	By       string
+	Scope    string
+	Reason   string
+	Asked    *Asked
+	Err      error
+	Finish   RecordDecision // commits this resolution with its judge inference
+}
+
+// Asked captures the immutable question actually shown to the user.
+type Asked struct {
+	Options []string
+	Detail  json.RawMessage
+	At      int64 // Unix milliseconds
+}
+
+// RecordDecision synchronously records a final verdict before execution.
+type RecordDecision func(context.Context, Resolution) error
 
 // Decision represents a permission decision.
 type Decision int
@@ -44,22 +69,9 @@ var readOnlyTools = map[string]bool{
 	"LSP":       true,
 }
 
-// IsReadOnlyTool reports whether the tool only reads from the workspace
-// or remote sources. Used by callers that need a stricter classification
-// than IsSafeTool (which also covers task / question tools).
-func IsReadOnlyTool(name string) bool {
-	return readOnlyTools[name]
-}
-
 var safeTools = func() map[string]bool {
 	m := map[string]bool{
-		"TaskCreate":      true,
-		"TaskGet":         true,
-		"TaskUpdate":      true,
 		"AskUserQuestion": true,
-		// Evolve only queues a background self-learning review — it writes
-		// nothing itself, so it auto-allows like the task/question tools.
-		"Evolve": true,
 	}
 	for name := range readOnlyTools {
 		m[name] = true

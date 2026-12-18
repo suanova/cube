@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/suanova/cube/discussions
     about: Ask questions, share ideas, and discuss usage here.
   - name: 📖 Documentation
-    url: https://genai-io.github.io/san/docs.html
+    url: https://github.com/suanova/cube/blob/main/docs/index.md
     about: Guides, concepts, and reference.

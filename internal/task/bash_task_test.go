@@ -24,7 +24,7 @@ func newRunningBashTask(t *testing.T, id, command, description string) *BashTask
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start helper process: %v", err)
 	}
-	return NewBashTask(id, command, description, cmd, cancel)
+	return NewBashTask(id, command, description, cmd, cancel, "")
 }
 
 func TestBashTask_Complete(t *testing.T) {
@@ -149,7 +149,7 @@ func TestBashTask_ConcurrentAccess(t *testing.T) {
 	var wg sync.WaitGroup
 
 	// Multiple goroutines reading and writing
-	for i := 0; i < 10; i++ {
+	for range 10 {
 		wg.Add(3)
 
 		go func() {
@@ -254,7 +254,7 @@ func TestBashTaskStopIsNotAFailure(t *testing.T) {
 
 // Bash exposes the task's process-group ID, so the model can send this same
 // SIGTERM directly from a later Bash invocation. The real *exec.ExitError
-// from that death must classify as stopped, same as a Manager.Kill call.
+// from that death must classify as stopped, same as a RunSet.Kill call.
 func TestBashTaskDirectGracefulTerminationIsNotAFailure(t *testing.T) {
 	task := newRunningBashTask(t, "direct-stop-id", "sleep 100", "Long task")
 
@@ -280,7 +280,7 @@ func TestBashTaskTimeoutRemainsAFailure(t *testing.T) {
 	cmd := exec.Command("echo", "test")
 	cmd.Start()
 
-	task := NewBashTask("timeout-id", "sleep 100", "Long task", cmd, cancel)
+	task := NewBashTask("timeout-id", "sleep 100", "Long task", cmd, cancel, "")
 
 	<-ctx.Done()
 	task.Complete(signalExitCode(syscall.SIGKILL), errors.New("signal: killed"))
@@ -299,7 +299,7 @@ func TestBashTaskStopDoesNotCancelTheRun(t *testing.T) {
 	}
 
 	cancelled := false
-	task := NewBashTask("graceful-id", "sleep 100", "Long task", cmd, func() { cancelled = true })
+	task := NewBashTask("graceful-id", "sleep 100", "Long task", cmd, func() { cancelled = true }, "")
 
 	_ = task.Stop()
 
@@ -320,7 +320,7 @@ func TestKillCancelsWhenACancelFuncIsPresent(t *testing.T) {
 	}
 
 	cancelled := false
-	task := NewBashTask("kill-id", "sleep 100", "Long task", cmd, func() { cancelled = true })
+	task := NewBashTask("kill-id", "sleep 100", "Long task", cmd, func() { cancelled = true }, "")
 
 	_ = task.Kill()
 
@@ -337,7 +337,7 @@ func TestStopRefusedAfterReap(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start helper process: %v", err)
 	}
-	task := NewBashTask("reaped-id", "true", "done task", cmd, func() {})
+	task := NewBashTask("reaped-id", "true", "done task", cmd, func() {}, "")
 
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("wait: %v", err)
@@ -351,7 +351,7 @@ func TestStopRefusedAfterReap(t *testing.T) {
 
 // A background command that never stops talking used to have every byte it
 // ever printed held in memory for the life of the process: BashTask skipped
-// the cap AgentTask applied, and the manager never forgets a task.
+// the cap AgentTask applied, and the run set never forgets a task.
 func TestBashTaskOutputIsCapped(t *testing.T) {
 	task := newRunningBashTask(t, "cap-id", "chatty", "Chatty task")
 

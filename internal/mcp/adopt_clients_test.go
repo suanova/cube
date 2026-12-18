@@ -2,71 +2,80 @@ package mcp
 
 import (
 	"context"
-	"sync"
+	"maps"
+	"strings"
 	"testing"
 	"time"
-
-	"github.com/genai-io/san/internal/mcp/transport"
 )
 
-// liveTransport stands in for a running MCP server: alive until Close.
-type liveTransport struct {
-	mu     sync.Mutex
-	closed bool
-}
-
-func (t *liveTransport) Start(context.Context) error { return nil }
-func (t *liveTransport) Send(context.Context, *transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
-	return &transport.JSONRPCResponse{}, nil
-}
-func (t *liveTransport) SendNotification(context.Context, *transport.JSONRPCNotification) error {
-	return nil
-}
-func (t *liveTransport) Close() error {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.closed = true
-	return nil
-}
-func (t *liveTransport) IsAlive() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return !t.closed
-}
-func (t *liveTransport) SetNotificationHandler(transport.NotificationHandler) {}
-
-func (t *liveTransport) isClosed() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.closed
-}
-
-// connectedClient builds a Client already in the connected state, backed by tr.
-func connectedClient(t *testing.T, cfg ServerConfig, tr transport.Transport) *Client {
-	t.Helper()
-	c := NewClient(cfg)
-	c.TransportFactory = func() (transport.Transport, error) { return tr, nil }
-	c.mu.Lock()
-	c.transport = tr
-	c.connected = true
-	c.mu.Unlock()
-	return c
-}
-
-func registryWith(configs map[string]ServerConfig, clients map[string]*Client) *Registry {
-	r := newEmptyRegistry()
-	for name, cfg := range configs {
-		r.configs[name] = cfg
+func TestAdoptLiveClientsRebindsNotifications(t *testing.T) {
+	cfg := ServerConfig{Name: "docs"}
+	client := connectedClient(t, cfg, newFakeSession())
+	t.Cleanup(func() { _ = client.Disconnect() })
+	old := registryWith(map[string]ServerConfig{"docs": cfg}, map[string]*Client{"docs": client})
+	oldCalls, freshCalls := 0, 0
+	old.SetOnToolsChanged(func() { oldCalls++ })
+	client.SetOnToolsChanged(old.notifyToolsChanged)
+	fresh := registryWith(map[string]ServerConfig{"docs": cfg}, nil)
+	fresh.SetOnToolsChanged(func() { freshCalls++; fresh.mu.RLock(); fresh.mu.RUnlock() })
+	fresh.adoptLiveClients(old)
+	client.notifyToolsChanged()
+	old.notifyToolsChanged()
+	if oldCalls != 0 || freshCalls != 1 {
+		t.Fatalf("notifications: old=%d fresh=%d; want 0, 1", oldCalls, freshCalls)
 	}
+	// Reusing the retired source must not steal the already transferred client.
+	other := registryWith(map[string]ServerConfig{"docs": cfg}, nil)
+	other.adoptLiveClients(old)
+	if fresh.clients["docs"] != client || len(other.clients) != 0 {
+		t.Fatal("repeated adoption changed ownership")
+	}
+	if err := old.Connect(context.Background(), "docs"); err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Fatalf("Connect on retired server set: %v", err)
+	}
+}
+
+func TestAdoptLiveClientsRejectsLateDial(t *testing.T) {
+	cfg := ServerConfig{Name: "docs"}
+	old := registryWith(map[string]ServerConfig{"docs": cfg}, nil)
+	started, release := make(chan struct{}), make(chan struct{})
+	tr := newFakeSession()
+	t.Cleanup(func() { _ = tr.Close() })
+	old.newClientForConfig = func(cfg ServerConfig) *Client {
+		client := NewClient(cfg)
+		client.dial = func(context.Context, func()) (conn, error) {
+			close(started)
+			<-release
+			return tr, nil
+		}
+		return client
+	}
+	result := make(chan error, 1)
+	go func() { result <- old.Connect(context.Background(), "docs") }()
+	<-started
+	fresh := registryWith(map[string]ServerConfig{"docs": cfg}, nil)
+	fresh.adoptLiveClients(old)
+	close(release)
+	if err := <-result; err == nil || !strings.Contains(err.Error(), "retired") {
+		t.Errorf("late Connect: %v; want retirement error", err)
+	}
+	if len(old.clients) != 0 || len(fresh.clients) != 0 {
+		t.Fatal("late dial retained by a server set")
+	}
+	select {
+	case <-tr.done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("late dial transport was not closed")
+	}
+}
+
+func registryWith(configs map[string]ServerConfig, clients map[string]*Client) *ServerSet {
+	r := newEmptyServerSet()
+	maps.Copy(r.configs, configs)
 	for name, c := range clients {
 		r.clients[name] = c
-		r.getOrCreateConnectionState(name).retainWithoutLeases = true
 	}
 	return r
-}
-
-func registryWithRetainedClients(configs map[string]ServerConfig, clients map[string]*Client) *Registry {
-	return registryWith(configs, clients)
 }
 
 // A user-level MCP server is configured in both the old project and the new
@@ -75,7 +84,7 @@ func registryWithRetainedClients(configs map[string]ServerConfig, clients map[st
 // nothing to reconnect it — AutoConnect only runs at startup.
 func TestAdoptLiveClientsKeepsUnchangedServersConnected(t *testing.T) {
 	cfg := ServerConfig{Name: "docs", Type: "stdio", Command: "docs-server", Args: []string{"--stdio"}}
-	tr := &liveTransport{}
+	tr := newFakeSession()
 	old := registryWith(
 		map[string]ServerConfig{"docs": cfg},
 		map[string]*Client{"docs": connectedClient(t, cfg, tr)},
@@ -100,7 +109,7 @@ func TestAdoptLiveClientsKeepsUnchangedServersConnected(t *testing.T) {
 // down — it was previously dropped still running, leaking the subprocess.
 func TestAdoptLiveClientsDisconnectsServersTheNewProjectDropped(t *testing.T) {
 	cfg := ServerConfig{Name: "old-proj", Type: "stdio", Command: "old-server"}
-	tr := &liveTransport{}
+	tr := newFakeSession()
 	old := registryWith(
 		map[string]ServerConfig{"old-proj": cfg},
 		map[string]*Client{"old-proj": connectedClient(t, cfg, tr)},
@@ -112,7 +121,7 @@ func TestAdoptLiveClientsDisconnectsServersTheNewProjectDropped(t *testing.T) {
 	if _, ok := fresh.clients["old-proj"]; ok {
 		t.Error("a server the new project does not configure was adopted")
 	}
-	waitFor(t, "the dropped server's transport to close", tr.isClosed)
+	waitForSessionClose(t, tr)
 }
 
 // Same name, different command: the config changed, so the old process is not
@@ -120,7 +129,7 @@ func TestAdoptLiveClientsDisconnectsServersTheNewProjectDropped(t *testing.T) {
 func TestAdoptLiveClientsRejectsAChangedConfig(t *testing.T) {
 	oldCfg := ServerConfig{Name: "docs", Type: "stdio", Command: "docs-server", Args: []string{"--v1"}}
 	newCfg := ServerConfig{Name: "docs", Type: "stdio", Command: "docs-server", Args: []string{"--v2"}}
-	tr := &liveTransport{}
+	tr := newFakeSession()
 	old := registryWith(
 		map[string]ServerConfig{"docs": oldCfg},
 		map[string]*Client{"docs": connectedClient(t, oldCfg, tr)},
@@ -132,68 +141,14 @@ func TestAdoptLiveClientsRejectsAChangedConfig(t *testing.T) {
 	if _, ok := fresh.clients["docs"]; ok {
 		t.Error("adopted a connection whose configuration no longer matches")
 	}
-	waitFor(t, "the stale server's transport to close", tr.isClosed)
+	waitForSessionClose(t, tr)
 }
 
-func TestTransferredConnectionNotifiesIncomingRegistryOnly(t *testing.T) {
-	cfg := ServerConfig{Name: "docs", Type: "stdio", Command: "docs-server"}
-	tr := &liveTransport{}
-	client := connectedClient(t, cfg, tr)
-	old := registryWithRetainedClients(map[string]ServerConfig{"docs": cfg}, map[string]*Client{"docs": client})
-	fresh := registryWithRetainedClients(map[string]ServerConfig{"docs": cfg}, nil)
-
-	var oldCalls, freshCalls int
-	old.SetOnToolsChanged(func() { oldCalls++ })
-	fresh.SetOnToolsChanged(func() { freshCalls++ })
-	client.SetOnToolsChanged(old.notifyToolsChanged)
-	fresh.transferRetainedConnectionsFrom(old)
-
-	client.mu.RLock()
-	callback := client.onToolsChanged
-	client.mu.RUnlock()
-	callback()
-	if oldCalls != 0 || freshCalls != 1 {
-		t.Fatalf("tools-changed callbacks = old:%d fresh:%d, want old:0 fresh:1", oldCalls, freshCalls)
-	}
-}
-
-func TestRegistryReplacementLeavesLeaseOwnedConnectionInOutgoingRegistry(t *testing.T) {
-	cfg := ServerConfig{Name: "docs", Type: "stdio", Command: "docs-server"}
-	tr := &liveTransport{}
-	client := connectedClient(t, cfg, tr)
-	old := registryWithRetainedClients(map[string]ServerConfig{"docs": cfg}, map[string]*Client{"docs": client})
-	old.getOrCreateConnectionState("docs").disconnectAfterFinalLease = true
-	s := old.connectionStates["docs"]
-	if s != nil {
-		s.retainWithoutLeases = false
-	}
-	old.getOrCreateConnectionState("docs").leaseCountsByEpoch = map[uint64]int{0: 1}
-
-	fresh := registryWithRetainedClients(map[string]ServerConfig{"docs": cfg}, nil)
-	fresh.transferRetainedConnectionsFrom(old)
-
-	if _, ok := fresh.clients["docs"]; ok {
-		t.Fatal("new registry adopted a temporary connection still owned by an active Agent")
-	}
-	if got := old.clients["docs"]; got != client {
-		t.Fatal("old registry lost the temporary connection before its lease cleanup")
-	}
-	if tr.isClosed() {
-		t.Fatal("reload closed a temporary connection still used by an active Agent")
-	}
-}
-
-// waitFor polls cond, since the teardown of servers that did not survive runs
-// detached — Disconnect can block for seconds and Initialize is on the UI
-// goroutine.
-func waitFor(t *testing.T, what string, cond func() bool) {
+func waitForSessionClose(t *testing.T, session *fakeSession) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if cond() {
-			return
-		}
-		time.Sleep(5 * time.Millisecond)
+	select {
+	case <-session.done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for transport to close")
 	}
-	t.Errorf("timed out waiting for %s", what)
 }

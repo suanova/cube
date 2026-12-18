@@ -202,7 +202,7 @@ func TestRegistry(t *testing.T) {
 	}
 
 	// Test GetEnabled
-	enabled := registry.GetEnabled()
+	enabled := registry.ListEnabled()
 	if len(enabled) != 1 {
 		t.Errorf("Registry.GetEnabled() length = %d, want 1", len(enabled))
 	}
@@ -255,19 +255,19 @@ func TestRegistry_EnableDisable_PersistsScopedSettings(t *testing.T) {
 			name:         "user enable",
 			scope:        ScopeUser,
 			enable:       true,
-			settingsPath: filepath.Join(tmpHome, ".san", "settings.json"),
+			settingsPath: filepath.Join(tmpHome, ".cube", "settings.json"),
 		},
 		{
 			name:         "project disable",
 			scope:        ScopeProject,
 			enable:       false,
-			settingsPath: filepath.Join(tmpCwd, ".san", "settings.json"),
+			settingsPath: filepath.Join(tmpCwd, ".cube", "settings.json"),
 		},
 		{
 			name:         "local disable",
 			scope:        ScopeLocal,
 			enable:       false,
-			settingsPath: filepath.Join(tmpCwd, ".san", "settings.local.json"),
+			settingsPath: filepath.Join(tmpCwd, ".cube", "settings.local.json"),
 		},
 	}
 
@@ -386,7 +386,7 @@ func TestInstaller_InstallAndUninstall_FromMarketplaceDirectory(t *testing.T) {
 
 	registry := NewRegistry()
 	installer := NewInstaller(registry, cwd)
-	if err := installer.marketplaceManager.AddDirectory("local-market", marketRoot); err != nil {
+	if err := installer.marketplaceSources.AddDirectory("local-market", marketRoot); err != nil {
 		t.Fatalf("AddDirectory() error: %v", err)
 	}
 	if err := installer.LoadMarketplaces(); err != nil {
@@ -462,8 +462,8 @@ func TestInstall_LoadsMarketplacesAndInstalls(t *testing.T) {
 
 	// Persist the marketplace to disk so the installer that Install() builds
 	// internally rediscovers it through LoadMarketplaces.
-	mgr := NewMarketplaceManager(cwd)
-	if err := mgr.AddDirectory("local-market", marketRoot); err != nil {
+	marketplaces := NewMarketplaces(cwd)
+	if err := marketplaces.AddDirectory("local-market", marketRoot); err != nil {
 		t.Fatalf("AddDirectory() error: %v", err)
 	}
 
@@ -485,7 +485,7 @@ func TestSyncOrPrune(t *testing.T) {
 	t.Run("prunes a broken github source when the local clone is gone", func(t *testing.T) {
 		tmp := t.TempDir()
 		t.Setenv("HOME", tmp)
-		m := NewMarketplaceManager(tmp)
+		m := NewMarketplaces(tmp)
 
 		if err := m.Add("ghost", MarketplaceEntry{
 			Source:          MarketplaceSourceInfo{Source: "github", Repo: "owner/repo"},
@@ -510,7 +510,7 @@ func TestSyncOrPrune(t *testing.T) {
 	t.Run("does not prune a non-github source on sync failure", func(t *testing.T) {
 		tmp := t.TempDir()
 		t.Setenv("HOME", tmp)
-		m := NewMarketplaceManager(tmp)
+		m := NewMarketplaces(tmp)
 
 		if err := m.Add("weird", MarketplaceEntry{
 			Source: MarketplaceSourceInfo{Source: "mystery"},
@@ -532,15 +532,23 @@ func TestRegistry_LoadScopeMergePrefersLocalOverProjectOverUser(t *testing.T) {
 	cwd := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 
-	writeTestPlugin(t, filepath.Join(tmpHome, ".san", "plugins", "shared"), "shared", "1.0.0", "user plugin", nil)
-	writeTestPlugin(t, filepath.Join(cwd, ".san", "plugins", "shared"), "shared", "1.0.0", "project plugin", nil)
-	writeTestPlugin(t, filepath.Join(cwd, ".san", "plugins-local", "shared"), "shared", "1.0.0", "local plugin", nil)
+	writeTestPlugin(t, filepath.Join(tmpHome, ".cube", "plugins", "shared"), "shared", "1.0.0", "user plugin", nil)
+	writeTestPlugin(t, filepath.Join(cwd, ".cube", "plugins", "shared"), "shared", "1.0.0", "project plugin", nil)
+	writeTestPlugin(t, filepath.Join(cwd, ".cube", "plugins-local", "shared"), "shared", "1.0.0", "local plugin", nil)
 
+	// Untrusted, only the user's own plugin loads.
 	registry := NewRegistry()
 	if err := registry.Load(context.Background(), cwd); err != nil {
 		t.Fatalf("Load() error: %v", err)
 	}
+	if p, ok := registry.Get("shared"); !ok || p.Scope != ScopeUser {
+		t.Fatalf("untrusted folder: want the user plugin, got %+v", p)
+	}
 
+	t.Setenv("SAN_TRUST_WORKSPACE", "1")
+	if err := registry.Load(context.Background(), cwd); err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
 	p, ok := registry.Get("shared")
 	if !ok {
 		t.Fatal("expected merged plugin to be present")

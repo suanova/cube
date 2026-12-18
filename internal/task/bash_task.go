@@ -10,12 +10,15 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/genai-io/san/internal/proc"
+	"github.com/genai-io/san/internal/infra/process"
 )
 
 // BashTask represents a background bash command task
 // It implements the BackgroundTask interface
 type BashTask struct {
+	parentSessionID string // fixed before registration
+	ownerAgentID    string // fixed before registration
+
 	ID          string    // Unique task ID
 	Command     string    // The command being executed
 	Description string    // Brief description
@@ -39,34 +42,42 @@ type BashTask struct {
 	// atomic for the same reason as stopRequested.
 	reaped atomic.Bool
 
-	mu       sync.RWMutex  // Protects mutable fields below
-	status   TaskStatus    // Current status
-	endTime  time.Time     // When the task ended (if completed)
-	exitCode int           // Exit code (if completed)
-	errMsg   string        // Error message (if failed)
-	output   bytes.Buffer  // Collected stdout/stderr
-	done     chan struct{} // Closed when task completes
-	doneOnce sync.Once     // Guards done channel close
+	failure   FailureInfo
+	lifetime  Lifetime
+	mu        sync.RWMutex  // Protects mutable fields below
+	status    TaskStatus    // Current status
+	endTime   time.Time     // When the task ended (if completed)
+	exitCode  int           // Exit code (if completed)
+	errMsg    string        // Error message (if failed)
+	outputErr string        // First output-log failure.
+	output    bytes.Buffer  // Collected stdout/stderr
+	done      chan struct{} // Closed when task completes
+	doneOnce  sync.Once     // Guards done channel close
 }
 
 // Verify BashTask implements BackgroundTask
 var _ BackgroundTask = (*BashTask)(nil)
 
-// NewBashTask creates a new bash task
-func NewBashTask(id, command, description string, cmd *exec.Cmd, cancel context.CancelFunc) *BashTask {
+// NewBashTask creates a new bash task; outputPath "" keeps output in memory.
+func NewBashTask(id, command, description string, cmd *exec.Cmd, cancel context.CancelFunc, outputPath string) *BashTask {
+	outputFile, outputErr := initOutputFile(outputPath)
 	task := &BashTask{
 		ID:          id,
 		Command:     command,
 		Description: description,
+		lifetime:    LifetimeJob,
 		status:      StatusRunning,
 		PID:         cmd.Process.Pid,
 		StartTime:   time.Now(),
-		OutputFile:  initOutputFile(id),
+		OutputFile:  outputFile,
 		cmd:         cmd,
 		cancel:      cancel,
 		done:        make(chan struct{}),
 	}
-	appendOutputFile(task.OutputFile, outputRecord{
+	if outputErr != nil {
+		task.outputErr = outputErr.Error()
+	}
+	task.recordOutput(task.OutputFile, outputRecord{
 		Event:       "task.started",
 		TaskType:    string(TaskTypeBash),
 		Description: description,
@@ -100,10 +111,20 @@ func (t *BashTask) AppendOutput(data []byte) {
 	outputFile := t.OutputFile
 	t.mu.Unlock()
 
-	appendOutputFile(outputFile, outputRecord{
+	t.recordOutput(outputFile, outputRecord{
 		Event:   "task.output",
 		Content: string(data),
 	})
+}
+
+func (t *BashTask) recordOutput(path string, record outputRecord) {
+	if err := appendOutputFile(path, record); err != nil {
+		t.mu.Lock()
+		if t.outputErr == "" {
+			t.outputErr = err.Error()
+		}
+		t.mu.Unlock()
+	}
 }
 
 // GetOutput returns the current output
@@ -117,21 +138,69 @@ func (t *BashTask) GetOutput() string {
 // counterpart to AgentTask.Complete and classifying the same three outcomes.
 //
 // A stopped run reaches cmd.Wait as an ordinary signal death ("signal:
-// terminated"), never as context.Canceled. A manager-initiated stop records
+// terminated"), never as context.Canceled. A run set-initiated stop records
 // that intent before signalling; the Bash tool also reports a process-group
 // command that can send SIGTERM directly. Treat that graceful external
 // termination as stopped too. A timeout uses SIGKILL and remains a failure.
 func (t *BashTask) Complete(exitCode int, err error) {
+	t.CompleteWithContext(exitCode, err, nil, 0)
+}
+
+// CompleteWithContext records deadline evidence captured by the process owner
+// immediately after Wait, before cancellation or output-drain delays.
+func (t *BashTask) CompleteWithContext(exitCode int, err, contextErr error, timeout time.Duration) {
 	status, errMsg := StatusCompleted, ""
+	failure := FailureInfo{}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		exitCode = exitErr.ExitCode()
+		if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+			exitCode = signalExitCode(ws.Signal())
+			failure.Signal = ws.Signal().String()
+			failure.Kind = FailureSignal
+		}
+	}
+	t.mu.RLock()
+	service := t.lifetime == LifetimeService
+	t.mu.RUnlock()
 	switch {
-	case t.stopRequested.Load() || wasGracefullyTerminated(err):
+	case t.stopRequested.Load() || (!service && wasGracefullyTerminated(err)):
 		status, errMsg = StatusStopped, "stopped before completion"
+		failure = FailureInfo{}
+	case errors.Is(contextErr, context.DeadlineExceeded):
+		status, failure.Kind, failure.Timeout = StatusFailed, FailureTimeout, timeout
+		errMsg = "command timed out after " + timeout.String()
+		if err != nil {
+			errMsg += ": " + err.Error()
+		}
 	case err != nil:
 		status, errMsg = StatusFailed, err.Error()
+		if failure.Kind == "" {
+			failure.Kind = FailureUnknown
+			if errors.As(err, &exitErr) {
+				failure.Kind = FailureExit
+			}
+		}
 	case exitCode != 0:
-		status = StatusFailed
+		status, failure.Kind = StatusFailed, FailureExit
+	case service:
+		status, failure.Kind, errMsg = StatusFailed, FailureExit, "service exited unexpectedly (exit code 0)"
 	}
+	t.mu.Lock()
+	if t.status == StatusRunning {
+		t.failure = failure
+	}
+	t.mu.Unlock()
 	t.finalize(status, exitCode, errMsg)
+}
+
+// SetLifetime configures ownership before the process-wait goroutine starts.
+func (t *BashTask) SetLifetime(lifetime Lifetime) {
+	t.mu.Lock()
+	t.lifetime = lifetime
+	path := t.OutputFile
+	t.mu.Unlock()
+	t.recordOutput(path, outputRecord{Event: "task.lifetime", Metadata: map[string]any{"lifetime": lifetime}})
 }
 
 // wasGracefullyTerminated reports whether the child died of SIGTERM — the
@@ -153,7 +222,13 @@ func wasGracefullyTerminated(err error) bool {
 func signalExitCode(sig syscall.Signal) int { return 128 + int(sig) }
 
 // markKilled marks the task as killed (internal use).
-func (t *BashTask) markKilled() { t.finalize(StatusKilled, signalExitCode(syscall.SIGKILL), "") }
+func (t *BashTask) markKilled() {
+	if t.stopRequested.Load() {
+		t.finalize(StatusStopped, signalExitCode(syscall.SIGKILL), "stopped before completion")
+		return
+	}
+	t.finalize(StatusKilled, signalExitCode(syscall.SIGKILL), "")
+}
 
 // finalize performs the one and only terminal transition a BashTask can make.
 // Every route out of StatusRunning — clean exit, non-zero exit, error, kill —
@@ -174,12 +249,15 @@ func (t *BashTask) finalize(status TaskStatus, exitCode int, errMsg string) {
 	t.exitCode = exitCode
 	t.errMsg = errMsg
 	outputFile := t.OutputFile
+	failure, lifetime := t.failure, t.lifetime
 	t.mu.Unlock()
 
-	appendOutputFile(outputFile, outputRecord{
+	t.recordOutput(outputFile, outputRecord{
 		Event:  "task.completed",
 		Status: string(status),
 		Metadata: map[string]any{
+			"failure":   failure,
+			"lifetime":  lifetime,
 			"exit_code": exitCode,
 			"error":     errMsg,
 		},
@@ -213,14 +291,14 @@ func (t *BashTask) WaitForCompletion(timeout time.Duration) bool {
 // It deliberately leaves the task context alone. exec wires cmd.Cancel to
 // SIGKILL the group the instant that context is done, so cancelling here would
 // deliver the kill before the SIGTERM and the graceful stop would never
-// actually happen. Escalation belongs to the caller: Manager.Kill waits
+// actually happen. Escalation belongs to the caller: RunSet.Kill waits
 // gracefulStopTimeout and then falls back to Kill.
 func (t *BashTask) Stop() error {
 	t.stopRequested.Store(true)
 	if t.reaped.Load() {
 		return nil // already gone; the PGID is no longer ours to signal
 	}
-	return proc.TerminateGroup(t.cmd, syscall.SIGTERM)
+	return process.TerminateGroup(t.cmd, syscall.SIGTERM)
 }
 
 // Kill forcefully terminates the task (SIGKILL). markKilled runs even if the
@@ -237,7 +315,7 @@ func (t *BashTask) Kill() error {
 	if t.cancel != nil {
 		t.cancel()
 	} else if !t.reaped.Load() {
-		err = proc.TerminateGroup(t.cmd, syscall.SIGKILL)
+		err = process.TerminateGroup(t.cmd, syscall.SIGKILL)
 	}
 	t.markKilled()
 	return err
@@ -263,6 +341,9 @@ func (t *BashTask) GetStatus() TaskInfo {
 	defer t.mu.RUnlock()
 
 	return TaskInfo{
+		ParentSessionID: t.parentSessionID,
+		OwnerAgentID:    t.ownerAgentID,
+
 		ID:          t.ID,
 		Type:        TaskTypeBash,
 		Command:     t.Command,
@@ -272,7 +353,10 @@ func (t *BashTask) GetStatus() TaskInfo {
 		StartTime:   t.StartTime,
 		EndTime:     t.endTime,
 		ExitCode:    t.exitCode,
-		OutputFile:  t.OutputFile,
+		OutputFile:  usableOutputPath(t.OutputFile, t.outputErr),
+		OutputError: t.outputErr,
+		Failure:     t.failure,
+		Lifetime:    t.lifetime,
 		Error:       t.errMsg,
 		Output:      t.output.String(),
 	}

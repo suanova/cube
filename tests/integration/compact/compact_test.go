@@ -2,23 +2,25 @@ package compact_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
-	"github.com/genai-io/san/internal/app/conv"
 	"github.com/genai-io/san/internal/core"
 	"github.com/genai-io/san/internal/llm"
+	"github.com/genai-io/san/internal/runtime"
 	"github.com/genai-io/san/tests/integration/testutil"
+	"github.com/genai-io/sdk-go/pkg/ai"
 )
 
-func newFakeClient(responses ...llm.CompletionResponse) (*llm.Client, *llm.FakeLLM) {
-	fake := &llm.FakeLLM{Responses: responses}
+func newFakeClient(responses ...llm.CompletionResponse) (*llm.Client, *testutil.FakeProvider) {
+	fake := &testutil.FakeProvider{Responses: responses}
 	return testutil.NewTestClient(fake), fake
 }
 
 func TestCompact_SummarizesConversation(t *testing.T) {
 	c, _ := newFakeClient(
-		llm.CompletionResponse{Content: "Summary: discussed file reading", StopReason: "end_turn"},
+		llm.CompletionResponse{Content: ai.TextContent("Summary: discussed file reading"), StopReason: "end_turn"},
 	)
 
 	msgs := []core.Message{
@@ -28,29 +30,32 @@ func TestCompact_SummarizesConversation(t *testing.T) {
 		core.AssistantMessage("you're welcome", "", nil),
 	}
 
-	summary, count, err := conv.CompactConversation(context.Background(), c, msgs, "")
+	summary, count, err := runtime.CompactConversation(context.Background(), c, msgs, "", nil)
 	if err != nil {
 		t.Fatalf("CompactConversation() error: %v", err)
 	}
 	if count != 4 {
 		t.Errorf("expected count 4, got %d", count)
 	}
-	if summary != "Summary: discussed file reading" {
+	// The person's own messages ride along verbatim after the model's summary.
+	want := "Summary: discussed file reading\n\n## Recent User Messages (verbatim)\n\nread the file\n\n---\n\nthanks"
+	if summary != want {
 		t.Errorf("unexpected summary: %q", summary)
 	}
 }
 
 func TestCompact_WithFocus(t *testing.T) {
 	c, fake := newFakeClient(
-		llm.CompletionResponse{Content: "Focused summary on testing", StopReason: "end_turn"},
+		llm.CompletionResponse{Content: ai.TextContent("Focused summary on testing"), StopReason: "end_turn"},
 	)
 
 	msgs := []core.Message{
 		core.UserMessage("write tests", nil),
 		core.AssistantMessage("ok", "", nil),
+		core.UserMessage("and run them", nil),
 	}
 
-	_, _, err := conv.CompactConversation(context.Background(), c, msgs, "testing")
+	_, _, err := runtime.CompactConversation(context.Background(), c, msgs, "testing", nil)
 	if err != nil {
 		t.Fatalf("CompactConversation() error: %v", err)
 	}
@@ -58,39 +63,56 @@ func TestCompact_WithFocus(t *testing.T) {
 	if len(fake.Calls) != 1 {
 		t.Fatalf("expected 1 call, got %d", len(fake.Calls))
 	}
-	if !strings.Contains(fake.Calls[0].Messages[0].Content, "testing") {
+	if !strings.Contains(fake.Calls[0].Messages[0].Text(), "testing") {
 		t.Error("expected focus string 'testing' in sent messages")
 	}
 }
 
-func TestCompact_EmptyConversation(t *testing.T) {
-	c, _ := newFakeClient(
-		llm.CompletionResponse{Content: "Empty summary", StopReason: "end_turn"},
-	)
-
-	summary, count, err := conv.CompactConversation(context.Background(), c, nil, "")
-	if err != nil {
-		t.Fatalf("CompactConversation() error: %v", err)
-	}
-	if count != 0 {
-		t.Errorf("expected count 0, got %d", count)
-	}
-	if summary == "" {
-		t.Error("expected non-empty summary even for empty conversation")
+// A conversation with nothing to lose is not compacted. Summarising it spends
+// a model call to make the prompt no shorter, and pressing /compact on a
+// summary summarises the summary — a little worse each time.
+func TestAConversationTooShortToShortenIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		msgs []core.Message
+	}{
+		{"nothing at all", nil},
+		{"a lone summary", []core.Message{core.UserMessage("Previous context:\nthe summary", nil)}},
+		{"an opening turn and its reply", []core.Message{
+			core.UserMessage("hi", nil),
+			core.AssistantMessage("hello", "", nil),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, fake := newFakeClient(
+				llm.CompletionResponse{Content: ai.TextContent("a summary nobody asked for"), StopReason: ai.StopEndTurn},
+			)
+			_, count, err := runtime.CompactConversation(context.Background(), c, tc.msgs, "", nil)
+			if !errors.Is(err, runtime.ErrNothingToCompact) {
+				t.Fatalf("err = %v, want ErrNothingToCompact", err)
+			}
+			if count != len(tc.msgs) {
+				t.Errorf("count = %d, want %d — the caller is told what it has", count, len(tc.msgs))
+			}
+			if len(fake.Calls) != 0 {
+				t.Errorf("spent %d model calls on a conversation it refused to shorten", len(fake.Calls))
+			}
+		})
 	}
 }
 
 func TestCompact_WithoutOptionalSections_LeavesPromptPlain(t *testing.T) {
 	c, fake := newFakeClient(
-		llm.CompletionResponse{Content: "Plain summary", StopReason: "end_turn"},
+		llm.CompletionResponse{Content: ai.TextContent("Plain summary"), StopReason: "end_turn"},
 	)
 
 	msgs := []core.Message{
 		core.UserMessage("inspect session state", nil),
 		core.AssistantMessage("checking now", "", nil),
+		core.UserMessage("what did you find", nil),
 	}
 
-	_, _, err := conv.CompactConversation(context.Background(), c, msgs, "")
+	_, _, err := runtime.CompactConversation(context.Background(), c, msgs, "", nil)
 	if err != nil {
 		t.Fatalf("CompactConversation() error: %v", err)
 	}
@@ -99,7 +121,7 @@ func TestCompact_WithoutOptionalSections_LeavesPromptPlain(t *testing.T) {
 		t.Fatalf("expected 1 call, got %d", len(fake.Calls))
 	}
 
-	sent := fake.Calls[0].Messages[0].Content
+	sent := fake.Calls[0].Messages[0].Content.Text()
 	if strings.Contains(sent, "**Important**: Focus the summary on:") {
 		t.Fatal("did not expect focus directive without focus override")
 	}
@@ -115,25 +137,23 @@ func TestNeedsCompaction(t *testing.T) {
 	tests := []struct {
 		name   string
 		input  int
-		limit  int
+		budget int
 		expect bool
 	}{
-		{"zero limit", 100, 0, false},
+		{"unknown budget", 100, 0, false},
 		{"zero tokens", 0, 1000, false},
 		{"well below", 500, 1000, false},
-		{"at 89%", 890, 1000, false},
-		{"at 90%", 900, 1000, true},
-		{"at 95%", 950, 1000, true},
-		{"at 100%", 1000, 1000, true},
-		{"over limit", 1100, 1000, true},
+		{"just under", 999, 1000, false},
+		{"at budget", 1000, 1000, true},
+		{"over budget", 1100, 1000, true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := core.NeedsCompaction(tt.input, tt.limit)
+			got := core.NeedsCompaction(tt.input, tt.budget)
 			if got != tt.expect {
 				t.Errorf("NeedsCompaction(%d, %d) = %v, want %v",
-					tt.input, tt.limit, got, tt.expect)
+					tt.input, tt.budget, got, tt.expect)
 			}
 		})
 	}

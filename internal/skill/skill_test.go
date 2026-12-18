@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/genai-io/san/internal/setting"
 )
 
 func TestSkillStateNextState(t *testing.T) {
@@ -133,6 +135,46 @@ Example instructions.
 	}
 }
 
+func TestProjectSkillSearchPrecedence(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, tc := range []struct {
+		name    string
+		sources []string
+		want    string
+		scope   SkillScope
+	}{
+		{"shared only", []string{".agents"}, ".agents", ScopeAgentsProject},
+		{"shared over Claude", []string{".claude", ".agents"}, ".agents", ScopeAgentsProject},
+		{"San over shared and Claude", []string{".claude", ".agents", ".san"}, ".san", ScopeProject},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd := t.TempDir()
+			for _, source := range tc.sources {
+				dir := filepath.Join(cwd, source, "skills", "team", "review")
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: review\ndescription: Review code\n---\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			skills, err := newLoader(cwd).loadAll()
+			if err != nil {
+				t.Fatal(err)
+			}
+			sk, ok := skills["review"]
+			if !ok {
+				t.Fatal("review skill not found")
+			}
+			wantPath := filepath.Join(cwd, tc.want, "skills", "team", "review", "SKILL.md")
+			if sk.FilePath != wantPath || sk.Scope != tc.scope {
+				t.Errorf("review loaded from %s (%s), want %s (%s)", sk.FilePath, sk.Scope, wantPath, tc.scope)
+			}
+		})
+	}
+}
+
 func TestLoadSkillWithNamespace(t *testing.T) {
 	// Create temporary directories for skills
 	tmpDir := t.TempDir()
@@ -245,7 +287,7 @@ Test instructions.
 	}
 
 	// Test SetState (to user level)
-	err = registry.SetState("registry-test", StateActive, true)
+	err = registry.SetState("registry-test", StateActive, setting.ScopeUser)
 	if err != nil {
 		t.Fatalf("SetState failed: %v", err)
 	}
@@ -254,18 +296,37 @@ Test instructions.
 	}
 
 	// Test GetActive
-	activeSkills := registry.GetActive()
+	activeSkills := registry.ListActive()
 	if len(activeSkills) != 1 {
 		t.Errorf("GetActive returned %d skills, want 1", len(activeSkills))
 	}
 
-	// Test GetSkillsSection
-	prompt := registry.GetSkillsSection()
+	// Test PromptSection
+	prompt := registry.PromptSection()
 	if prompt == "" {
-		t.Error("GetSkillsSection returned empty string for active skill")
+		t.Error("PromptSection returned empty string for active skill")
 	}
 	if !contains(prompt, "registry-test") {
 		t.Error("Prompt should contain skill name")
+	}
+}
+
+func TestRegistryNilStoreSafety(t *testing.T) {
+	r := NewRegistry()
+	r.skills["mem-skill"] = &Skill{Name: "mem-skill", State: StateEnable}
+
+	if got := r.StatesAt(setting.ScopeProject); got != nil {
+		t.Fatalf("StatesAt(ScopeProject) = %v, want nil", got)
+	}
+	if got := r.StatesAt(setting.ScopeUser); got != nil {
+		t.Fatalf("StatesAt(ScopeUser) = %v, want nil", got)
+	}
+	if err := r.SetState("mem-skill", StateActive, setting.ScopeProject); err != nil {
+		t.Fatalf("SetState with nil store returned err: %v", err)
+	}
+	sk, _ := r.Get("mem-skill")
+	if sk.State != StateActive {
+		t.Fatalf("in-memory state = %q, want %q", sk.State, StateActive)
 	}
 }
 
@@ -377,5 +438,33 @@ Review instructions.
 
 	if skill.Namespace != "code" {
 		t.Errorf("Namespace = %s, want 'code' (explicit frontmatter)", skill.Namespace)
+	}
+}
+
+// A skill folder linked in from a shared repo loads like a real one.
+func TestLoadAllSkillsFollowsSymlinks(t *testing.T) {
+	tmpDir := t.TempDir()
+	shared := filepath.Join(tmpDir, "playbooks", "jenkins")
+	if err := os.MkdirAll(shared, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := "---\nname: jenkins\ndescription: Run Jenkins jobs\n---\n\nSteps.\n"
+	if err := os.WriteFile(filepath.Join(shared, "SKILL.md"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	skillsDir := filepath.Join(tmpDir, ".san", "skills")
+	if err := os.MkdirAll(skillsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(shared, filepath.Join(skillsDir, "jenkins")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	skills, err := (&loader{cwd: tmpDir}).loadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := skills["jenkins"]; !ok {
+		t.Fatal("the symlinked jenkins skill was not loaded")
 	}
 }

@@ -1,67 +1,26 @@
 # Cube Agent Guide
 
-This file is the short navigation map for agents and contributors. Keep durable
-knowledge in `docs/`; keep this file focused on where to look and what rules to
-follow before changing code.
+Cube is a fork of [San](https://github.com/genai-io/san); the Go module path
+stays `github.com/genai-io/san`. The CLI entry point is `cmd/cube`.
 
-`AGENTS.md` is a static navigation aid for whoever opens the repository.
-`CUBE.md` and `CLAUDE.md` at the project root are loaded into the running
-agent's system prompt at startup — they belong to runtime context, not to
-this file. Do not mix the two.
+Keep this file to repository-wide rules and pointers. Inspect the checkout for
+its current structure; use the package map for ownership. Put local conventions
+in the nearest `AGENTS.md` and private notes in `AGENTS.local.md` (git-ignored).
 
-Cube is a fork of [san](https://github.com/genai-io/san); the Go module path
-remains `github.com/genai-io/san`. The `upstream` git remote points at the
-original repo for fetching future updates.
+## Where to look
 
-## Start Here
+- [Docs and feature index](docs/index.md)
+- [Package ownership](docs/packages/package-map.md)
+- [Build, test, lint, and format](docs/operations/development.md)
 
-- Product overview: `README.md`
-- Documentation index: `docs/index.md`
-- Detailed architecture: `docs/concepts/architecture.md`
-- Package map and ownership: `docs/reference/package-map.md`
-- Dependency rules: `docs/reference/dependency-rules.md`
-- Feature notes: `docs/packages/index.md`
-- Development workflow: `docs/operations/development.md`
+## Before changing code
 
-## Repository Shape
-
-- `cmd/cube`: CLI entrypoint and command wiring.
-- `internal/app`: Bubble Tea TUI shell, model composition, event routing.
-- `internal/core`: stable agent, message, tool, and system-prompt contracts.
-- `internal/agent`: agent construction and session-facing runtime setup.
-- `internal/llm`: model provider registry, clients, cost and logging helpers.
-- `internal/tool`: built-in tool registry, schemas, adapters, and executors.
-- `internal/session`: transcript persistence, projection, metadata, resume.
-- `internal/task`, `internal/subagent`, `internal/cron`: background work and orchestration.
-- `internal/command`, `internal/skill`, `internal/plugin`, `internal/mcp`, `internal/hook`: extension surfaces.
-- `internal/setting`, `internal/persona`: configuration and persona overlays.
-- `internal/log`, `internal/secret`, `internal/filecache`, `internal/markdown`, `internal/confdir`: infrastructure helpers.
-- `internal/selflearn`: background memory and skill review loop.
-- `docs`: durable explanations, design decisions, operations, and references.
-
-## Rules
-
-Before editing internal packages, read:
-
-- `docs/reference/dependency-rules.md` — allowed import directions and the
-  rule for each layer.
-- `docs/design/principles.md` — coding principles for package structure,
-  interfaces, tests, and context handling.
-
-Update those files when the rules change. Do not duplicate them here.
-
-## Common Commands
-
-See `docs/operations/development.md` for build / test / lint / format
-and the sandbox-friendly `GOCACHE` workaround. Update that file when
-commands change. Do not duplicate them here.
-
-## Documentation Rules
-
-- Add or update docs in the same change as architecture or workflow changes.
-- Each feature document should list purpose, entrypoints, core packages, flow,
-  configuration, tests, and common pitfalls.
-- Architecture decision records live in `docs/design/decisions/`.
-- File naming rules live in `docs/reference/file-naming.md`.
-- Active plans live in `notes/active/`; completed plans move to
-  `notes/completed/`.
+- Read the [dependency rules](docs/operations/dependency-rules.md) and
+  [design principles](docs/concepts/principles.md) before editing internal packages.
+- Keep Cube-specific policy and UI here; put reusable agent primitives in
+  [sdk-go](https://github.com/genai-io/sdk-go). Do not duplicate SDK behavior.
+- Update relevant docs alongside architecture or workflow changes. Keep docs and
+  comments concise; explain behavior and constraints, not directory listings or
+  implementation history. See [file naming](docs/operations/file-naming.md) and
+  [feature overview](docs/features.md).
+- Keep active plans in `notes/active/` and completed plans in `notes/completed/`.

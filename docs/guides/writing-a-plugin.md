@@ -4,7 +4,7 @@ A plugin is a single directory that bundles any combination of skills,
 subagents, slash commands, MCP servers, hooks, and env vars. Plugins are
 the distribution unit: one git repo, one tarball, one `pluginspec.json`.
 
-For the system-level design see [`packages/plugin.md`](../packages/2-feature/plugin.md)
+For the system-level design see [`packages/plugin.md`](../packages/plugin.md)
 and [`concepts/extension-model.md`](../concepts/extension-model.md).
 
 ## Directory Layout
@@ -99,7 +99,10 @@ into the relevant feature package:
 | `env/.env` | `internal/setting` (merged into runtime env) |
 
 This means the consumer packages do not import `plugin`; they receive
-contributions as data.
+contributions as data. An installed plugin normally runs from
+`~/.cube/plugins/cache/`. Cube sets `CUBE_PLUGIN_ROOT` and `CLAUDE_PLUGIN_ROOT`
+to the declaring plugin's actual directory for each command hook, even when
+several plugins are enabled.
 
 ## Minimal Working Plugin
 
@@ -184,7 +187,7 @@ the marketplace.
 
 ## See Also
 
-- [`packages/plugin.md`](../packages/2-feature/plugin.md) — loader, installer,
+- [`packages/plugin.md`](../packages/plugin.md) — loader, installer,
   marketplace internals.
 - [`writing-a-skill.md`](writing-a-skill.md), [`writing-a-subagent.md`](writing-a-subagent.md).
 - [`concepts/extension-model.md`](../concepts/extension-model.md) — how

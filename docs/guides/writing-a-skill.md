@@ -4,19 +4,21 @@ A skill is a markdown file the model can be made aware of, or that the
 user can invoke via a slash command. Skills are the simplest extension
 surface in Cube — one file, no install step.
 
-For the system-level design see [`packages/skill.md`](../packages/2-feature/skill.md)
+For the system-level design see [`packages/skill.md`](../packages/skill.md)
 and [`concepts/extension-model.md`](../concepts/extension-model.md).
 
 ## Where to Put It
 
 | Scope | Directory | When to use |
 |---|---|---|
-| Project | `<project>/.cube/skills/<name>/SKILL.md` | Skill tied to this project (lives in the repo). |
+| Project | `<project>/.cube/skills/<name>/SKILL.md` | Cube-specific skill tied to this project. |
+| Shared project | `<project>/.agents/skills/<name>/SKILL.md` | Project skill shared with other agents that scan `.agents/skills/`. |
 | User | `~/.cube/skills/<name>/SKILL.md` | Personal skill shared across projects. |
 | Claude-compat | `<project>/.claude/skills/<name>/SKILL.md` or `~/.claude/skills/<name>/SKILL.md` | If you also use Claude Code. |
 
-Project scope wins over user; user wins over Claude-compat. The directory
-name is the skill name.
+For standalone project skills with the same full name, `.cube/skills/` wins over
+`.agents/skills/`, which wins over `.claude/skills/`. All three are relative to
+Cube's current working directory and take precedence over user-level skills.
 
 ## Minimal Example
 
@@ -107,7 +109,7 @@ Default for newly discovered skills is `enable`. State is persisted in
 
 ## See Also
 
-- [`packages/skill.md`](../packages/2-feature/skill.md) — skill loader internals.
+- [`packages/skill.md`](../packages/skill.md) — skill loader internals.
 - [`concepts/extension-model.md`](../concepts/extension-model.md) — how
   skills relate to subagents, slash commands, plugins.
 - [`writing-a-plugin.md`](writing-a-plugin.md) — bundle multiple skills.

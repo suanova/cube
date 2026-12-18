@@ -1,6 +1,8 @@
 package loop_test
 
 import (
+	"github.com/genai-io/sdk-go/pkg/ai"
+
 	"context"
 	"testing"
 
@@ -10,7 +12,7 @@ import (
 )
 
 func TestAgent_SingleTurn_EndTurn(t *testing.T) {
-	ag, _ := testutil.NewTestAgent(t,
+	ag := testutil.NewTestAgent(t,
 		testutil.EndTurnResponse("hello world"),
 	)
 
@@ -28,7 +30,7 @@ func TestAgent_SingleTurn_EndTurn(t *testing.T) {
 	if result.Steps != 1 {
 		t.Errorf("expected 1 step, got %d", result.Steps)
 	}
-	if result.InputTokens == 0 {
+	if result.Usage.Input == 0 {
 		t.Error("expected non-zero input tokens")
 	}
 }
@@ -36,7 +38,7 @@ func TestAgent_SingleTurn_EndTurn(t *testing.T) {
 func TestAgent_MultiTurn_ToolUse(t *testing.T) {
 	testutil.RegisterFakeTool(t, "MyTool", "tool output")
 
-	ag, _ := testutil.NewTestAgent(t,
+	ag := testutil.NewTestAgent(t,
 		testutil.ToolCallResponse("MyTool", "tc1", `{}`),
 		testutil.EndTurnResponse("done after tool"),
 	)
@@ -58,10 +60,10 @@ func TestAgent_MultiTurn_ToolUse(t *testing.T) {
 	hasToolCall := false
 	hasToolResult := false
 	for _, m := range msgs {
-		if m.Role == core.RoleAssistant && len(m.ToolCalls) > 0 {
+		if m.Role == ai.RoleAssistant && len(m.ToolCalls()) > 0 {
 			hasToolCall = true
 		}
-		if m.ToolResult != nil {
+		if len(m.ToolResults()) > 0 {
 			hasToolResult = true
 		}
 	}
@@ -81,7 +83,7 @@ func TestAgent_MaxSteps(t *testing.T) {
 		responses[i] = testutil.ToolCallResponse("AlwaysTool", "tc", `{}`)
 	}
 
-	ag, _ := testutil.NewTestAgentWithMaxSteps(t, 3, responses...)
+	ag := testutil.NewTestAgentWithMaxSteps(t, 3, responses...)
 
 	result, err := testutil.RunAgent(context.Background(), ag, "go")
 	if err != nil {
@@ -97,7 +99,7 @@ func TestAgent_ContextCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // cancel immediately
 
-	ag, _ := testutil.NewTestAgent(t,
+	ag := testutil.NewTestAgent(t,
 		testutil.EndTurnResponse("should not reach"),
 	)
 
@@ -108,7 +110,7 @@ func TestAgent_ContextCancellation(t *testing.T) {
 }
 
 func TestAgent_UnknownTool(t *testing.T) {
-	ag, _ := testutil.NewTestAgent(t,
+	ag := testutil.NewTestAgent(t,
 		testutil.ToolCallResponse("NonExistent", "tc1", `{}`),
 		testutil.EndTurnResponse("recovered"),
 	)
@@ -124,7 +126,7 @@ func TestAgent_UnknownTool(t *testing.T) {
 
 	hasError := false
 	for _, m := range result.Messages {
-		if m.ToolResult != nil && m.ToolResult.IsError {
+		if len(m.ToolResults()) > 0 && m.ToolResults()[0].IsError {
 			hasError = true
 			break
 		}
@@ -138,7 +140,7 @@ func TestAgent_MultipleToolCalls(t *testing.T) {
 	testutil.RegisterFakeTool(t, "ToolA", "result A")
 	testutil.RegisterFakeTool(t, "ToolB", "result B")
 
-	ag, _ := testutil.NewTestAgent(t,
+	ag := testutil.NewTestAgent(t,
 		testutil.MultiToolCallResponse(
 			core.ToolCall{ID: "tc1", Name: "ToolA", Input: `{}`},
 			core.ToolCall{ID: "tc2", Name: "ToolB", Input: `{}`},
@@ -151,10 +153,14 @@ func TestAgent_MultipleToolCalls(t *testing.T) {
 		t.Fatalf("RunAgent() error: %v", err)
 	}
 
+	// A batch answers in one message carrying every result, which is the shape
+	// each protocol wants, so what is counted is results and not messages.
 	toolResults := 0
 	for _, m := range result.Messages {
-		if m.ToolResult != nil && !m.ToolResult.IsError {
-			toolResults++
+		for _, tr := range m.ToolResults() {
+			if !tr.IsError {
+				toolResults++
+			}
 		}
 	}
 	if toolResults != 2 {
@@ -165,7 +171,7 @@ func TestAgent_MultipleToolCalls(t *testing.T) {
 func TestAgent_TokenAccumulation(t *testing.T) {
 	testutil.RegisterFakeTool(t, "Tick", "ok")
 
-	ag, _ := testutil.NewTestAgent(t,
+	ag := testutil.NewTestAgent(t,
 		testutil.ToolCallResponse("Tick", "tc1", `{}`),
 		testutil.ToolCallResponse("Tick", "tc2", `{}`),
 		testutil.EndTurnResponseWithUsage("done", 20, 10),
@@ -182,10 +188,10 @@ func TestAgent_TokenAccumulation(t *testing.T) {
 
 	// Each of the first 2 responses has 10+5 usage, third has 20+10
 	// Total: 10+10+20=40 input, 5+5+10=20 output
-	if result.InputTokens != 40 {
-		t.Errorf("expected 40 input tokens, got %d", result.InputTokens)
+	if result.Usage.Input != 40 {
+		t.Errorf("expected 40 input tokens, got %d", result.Usage.Input)
 	}
-	if result.OutputTokens != 20 {
-		t.Errorf("expected 20 output tokens, got %d", result.OutputTokens)
+	if result.Usage.Output != 20 {
+		t.Errorf("expected 20 output tokens, got %d", result.Usage.Output)
 	}
 }

@@ -4,58 +4,31 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 )
 
-var (
-	outputDirMu sync.RWMutex
-	outputDir   string
-)
-
-// SetOutputDir configures the directory used for stable task output files.
-// It delegates to the internal implementation, keeping backward compatibility
-// for callers that call task.SetOutputDir() directly.
-func SetOutputDir(dir string) error {
-	return setOutputDir(dir)
-}
-
-// setOutputDir is the internal implementation.
-func setOutputDir(dir string) error {
-	outputDirMu.Lock()
-	defer outputDirMu.Unlock()
-
-	outputDir = dir
-	if dir == "" {
-		return nil
-	}
-	return os.MkdirAll(dir, 0o755)
-}
-
-// OutputPath returns the stable output file path for a task ID.
-func OutputPath(taskID string) string {
-	outputDirMu.RLock()
-	dir := outputDir
-	outputDirMu.RUnlock()
-	if dir == "" || taskID == "" {
-		return ""
-	}
-	return filepath.Join(dir, taskID+".log")
-}
-
-func initOutputFile(taskID string) string {
-	path := OutputPath(taskID)
+func initOutputFile(path string) (string, error) {
 	if path == "" {
-		return ""
+		return "", nil
 	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return ""
+		return "", err
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
 	if err != nil {
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// usableOutputPath never advertises an incomplete log as the full result.
+func usableOutputPath(path, outputErr string) string {
+	if outputErr != "" {
 		return ""
 	}
-	_ = f.Close()
 	return path
 }
 
@@ -69,20 +42,25 @@ type outputRecord struct {
 	Metadata    map[string]any `json:"metadata,omitempty"`
 }
 
-func appendOutputFile(path string, record outputRecord) {
+func appendOutputFile(path string, record outputRecord) error {
 	if path == "" || record.Event == "" {
-		return
+		return nil
 	}
 	record.Timestamp = time.Now().UTC().Format(time.RFC3339Nano)
 	data, err := json.Marshal(record)
 	if err != nil {
-		return
+		return err
 	}
 	data = append(data, '\n')
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	// Initialization owns creation. Recreating a removed log would lose earlier
+	// records while still advertising this path as the complete report.
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		return
+		return err
 	}
-	defer f.Close()
-	_, _ = f.Write(data)
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		return err
+	}
+	return f.Close()
 }

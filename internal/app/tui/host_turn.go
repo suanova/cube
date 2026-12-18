@@ -1,0 +1,1065 @@
+package tui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"sync/atomic"
+
+	apphook "github.com/genai-io/san/internal/app/hook"
+	"github.com/genai-io/san/internal/app/tui/chat"
+	"github.com/genai-io/san/internal/core"
+	"github.com/genai-io/san/internal/llm"
+	"github.com/genai-io/san/internal/persona"
+	"github.com/genai-io/san/internal/runtime"
+	"github.com/genai-io/san/internal/runtime/reminder"
+	"github.com/genai-io/san/internal/session"
+	"github.com/genai-io/san/internal/setting"
+	"github.com/genai-io/san/internal/todo"
+	"github.com/genai-io/san/internal/tool"
+	"github.com/genai-io/san/internal/tool/toolresult"
+	sdkagent "github.com/genai-io/sdk-go/pkg/agent"
+	"github.com/genai-io/sdk-go/pkg/ai"
+)
+
+func (h *Host) loadInputHistory(cwd string) {
+	if h.view == nil || h.view.Composer == nil {
+		return
+	}
+	h.view.Composer.SetHistory(loadInputHistory(cwd))
+}
+
+func (h *Host) recordInputHistory(text string, background bool) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	if h.view != nil && h.view.Composer != nil {
+		if background {
+			h.view.Composer.AppendHistory(text)
+		} else {
+			h.view.Composer.RecordHistory(text)
+		}
+	}
+	if !h.runOpts.NoSession {
+		appendInputHistory(h.cwd, text)
+	}
+}
+
+// Submit handles direct user prompt submission or slash command execution on
+// the UI goroutine.
+func (h *Host) Submit(raw string) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return
+	}
+	h.lastCtrlC = h.lastCtrlC.Truncate(0)
+	h.clearPromptSuggestion()
+	h.view.Suggestions.Clear()
+	h.view.Composer.SetText("")
+
+	if isExitRequest(text) {
+		h.engine.Stop()
+		return
+	}
+
+	// While a turn is streaming, compacting, summarizing a branch, or a Flow lease
+	// is capturing, only side commands (/btw, /recap, /group) and /flow stop execute
+	// immediately; all other slash commands and prompts queue until the boundary finishes.
+	if h.foregroundBusy() {
+		if isSideCommand(text) || isFlowStopCommand(text) {
+			h.recordInputHistory(text, false)
+			h.handleSlashCommand(text)
+			return
+		}
+		h.enqueuePrompt(text)
+		return
+	}
+
+	h.executeSubmission(text, false)
+}
+
+// submitQueued executes a previously queued prompt when released in the
+// background, preserving any draft or history recall active in the composer.
+func (h *Host) submitQueued(raw string) {
+	text := strings.TrimSpace(raw)
+	if text == "" {
+		return
+	}
+	if isExitRequest(text) {
+		h.engine.Stop()
+		return
+	}
+	h.executeSubmission(text, true)
+}
+
+func (h *Host) executeSubmission(text string, background bool) {
+	if strings.HasPrefix(text, "/") && leadingImagePath(h.cwd, text) == "" {
+		if h.handleSlashCommand(text) {
+			h.recordInputHistory(text, background)
+			return
+		}
+	}
+
+	if h.provider == nil || h.currentModel == nil {
+		if h.runUserPromptSubmitHook(text) {
+			h.recordInputHistory(text, background)
+			h.addNotice(chat.NoticeWarning, "No model configured. Run /model to select a provider and model.")
+			h.openModelPicker()
+		}
+		return
+	}
+
+	if h.dispatchTurnWithDisplay(text, text) {
+		h.recordInputHistory(text, background)
+	}
+}
+
+type queuedPrompt struct {
+	text   string
+	images map[int]core.Attachment
+}
+
+type promptQueue struct {
+	items    []queuedPrompt
+	nonEmpty atomic.Bool
+}
+
+func (q *promptQueue) empty() bool { return !q.nonEmpty.Load() }
+
+func (q *promptQueue) len() int { return len(q.items) }
+
+func (q *promptQueue) peek() (string, bool) {
+	if len(q.items) == 0 {
+		return "", false
+	}
+	return q.items[0].text, true
+}
+
+func (q *promptQueue) push(text string, images map[int]core.Attachment) {
+	q.items = append(q.items, queuedPrompt{text: text, images: images})
+	q.nonEmpty.Store(true)
+}
+
+func (q *promptQueue) shift() (queuedPrompt, bool) {
+	if len(q.items) == 0 {
+		return queuedPrompt{}, false
+	}
+	item := q.items[0]
+	q.items = q.items[1:]
+	q.nonEmpty.Store(len(q.items) > 0)
+	return item, true
+}
+
+func (q *promptQueue) pop() (queuedPrompt, bool) {
+	if len(q.items) == 0 {
+		return queuedPrompt{}, false
+	}
+	idx := len(q.items) - 1
+	item := q.items[idx]
+	q.items = q.items[:idx]
+	q.nonEmpty.Store(len(q.items) > 0)
+	return item, true
+}
+
+func (q *promptQueue) drainTexts() []string {
+	if len(q.items) == 0 {
+		return nil
+	}
+	out := q.texts()
+	q.clear()
+	return out
+}
+
+func (q *promptQueue) clear() int {
+	n := len(q.items)
+	q.items = nil
+	q.nonEmpty.Store(false)
+	return n
+}
+
+func (q *promptQueue) texts() []string {
+	if len(q.items) == 0 {
+		return nil
+	}
+	out := make([]string, len(q.items))
+	for i, it := range q.items {
+		out[i] = it.text
+	}
+	return out
+}
+
+func (h *Host) refreshQueuePreview() {
+	if h.view != nil && h.view.Queue != nil {
+		h.view.Queue.SetItems(h.pendingQueue.texts())
+	}
+}
+
+func (h *Host) enqueuePrompt(text string) {
+	h.pendingQueue.push(text, h.capturePendingImages(text))
+	h.refreshQueuePreview()
+	h.engine.RequestRender()
+}
+
+func (h *Host) drainMidTurnQueue(ctx context.Context) {
+	if h.pendingQueue.empty() || h.engine == nil || ctx.Err() != nil {
+		return
+	}
+	done := make(chan struct{})
+	h.engine.Update(func() {
+		defer close(done)
+		if ctx.Err() != nil {
+			return
+		}
+		for h.injectMidTurnQueuedPrompt() {
+		}
+	})
+	select {
+	case <-done:
+	case <-ctx.Done():
+	case <-h.engine.Done():
+	}
+}
+
+func (h *Host) foregroundBusy() bool {
+	return h.streaming || h.compacting || h.branchSummarizing || h.flowMainCapturing()
+}
+
+func (h *Host) canSteerMidTurn() bool {
+	return h.streaming && !h.compacting && !h.branchSummarizing && !h.flowMainCapturing()
+}
+
+func (h *Host) injectMidTurnQueuedPrompt() bool {
+	if !h.canSteerMidTurn() {
+		return false
+	}
+	raw, ok := h.pendingQueue.peek()
+	if !ok {
+		return false
+	}
+	if h.runtime == nil || !h.runtime.Active() || h.provider == nil || h.currentModel == nil {
+		return false
+	}
+	text := strings.TrimSpace(raw)
+	if text == "" || isExitRequest(text) || (strings.HasPrefix(text, "/") && leadingImagePath(h.cwd, text) == "") {
+		return false
+	}
+	item, _ := h.pendingQueue.shift()
+	h.restoreQueuedImages(item.images)
+	h.refreshQueuePreview()
+
+	content, display, attachments, ok := h.resolveUserImages(text)
+	if !ok {
+		for id := range item.images {
+			delete(h.pendingImages, id)
+		}
+		return true
+	}
+	if !h.runUserPromptSubmitHook(content) {
+		return true
+	}
+	h.detectThinkingKeywords(content)
+	h.cancelAutopilot()
+	h.pauseMission()
+	h.autopilotOfferDismissed = false
+	h.setAutopilotUserRequest(display)
+	h.grp.unattended = 0
+	h.grp.userTyped = true
+
+	um := chat.NewUserMessage(display)
+	if imgs := attachmentsToAIImages(attachments); len(imgs) > 0 {
+		um.SetImages(imgs)
+	}
+	h.view.Document.Append(um)
+	if h.view.Transcript.PinnedBottom() {
+		h.view.Transcript.ScrollToBottom()
+	}
+	h.view.Wait.Start("")
+	h.recordInputHistory(text, true)
+	h.engine.RequestRender()
+
+	if h.reminders != nil {
+		h.reminders.RequeueProvider(reminder.ProviderEnvironment)
+	}
+	msg := h.reminders.PrepareInput(core.UserMessage(content, attachments))
+	msg = h.attachWaitingGroupMessages(msg)
+	if err := h.runtime.SendInput(runtime.PendingInput{
+		Message:     msg,
+		FromUser:    true,
+		UserRequest: display,
+		RecallQuery: display,
+	}); err != nil {
+		h.addNotice(chat.NoticeError, fmt.Sprintf("Failed to send message: %v", err))
+		return false
+	}
+	return true
+}
+
+func (h *Host) dispatchTurnWithDisplay(text, display string) bool {
+	if strings.TrimSpace(display) == "" {
+		display = text
+	}
+	content, resolvedDisplay, attachments, ok := h.resolveUserImages(text)
+	if !ok {
+		return false
+	}
+	if display == text {
+		display = resolvedDisplay
+	}
+	if !h.runUserPromptSubmitHook(content) {
+		return false
+	}
+	h.detectThinkingKeywords(content)
+	h.cancelAutopilot()
+	h.pauseMission()
+	h.autopilotOfferDismissed = false
+	h.setAutopilotUserRequest(display)
+	h.grp.unattended = 0
+	h.grp.userTyped = true
+
+	// Render the user turn immediately.
+	um := chat.NewUserMessage(display)
+	if imgs := attachmentsToAIImages(attachments); len(imgs) > 0 {
+		um.SetImages(imgs)
+	}
+	h.view.Document.Append(um)
+	h.view.Transcript.ScrollToBottom()
+	h.streaming = true
+	h.lastFailedAssistant = nil
+	h.view.Wait.Start("")
+	h.refreshTracker()
+	h.refreshMissionOffer()
+	h.syncGroupState()
+	h.engine.RequestRender()
+
+	if err := h.ensureRuntime(); err != nil {
+		h.streaming = false
+		h.restoreThinkingKeywordOverride()
+		h.view.Wait.Stop()
+		h.syncGroupState()
+		h.addNotice(chat.NoticeError, fmt.Sprintf("Failed to start agent: %v", err))
+		return true
+	}
+
+	if h.reminders != nil {
+		h.reminders.RequeueProvider(reminder.ProviderEnvironment)
+	}
+	msg := h.reminders.PrepareInput(core.UserMessage(content, attachments))
+	msg = h.attachWaitingGroupMessages(msg)
+	if err := h.runtime.SendInput(runtime.PendingInput{
+		Message:     msg,
+		FromUser:    true,
+		UserRequest: display,
+		RecallQuery: display,
+	}); err != nil {
+		h.streaming = false
+		h.restoreThinkingKeywordOverride()
+		h.view.Wait.Stop()
+		h.syncGroupState()
+		h.addNotice(chat.NoticeError, fmt.Sprintf("Failed to send message: %v", err))
+	}
+	return true
+}
+
+func (h *Host) dispatchSyntheticTurn(prompt, display string, completion *session.Completion) {
+	if strings.TrimSpace(display) == "" {
+		display = prompt
+	}
+	h.clearPromptSuggestion()
+	h.view.Document.Append(chat.NewUserMessage(display))
+	if h.view.Transcript.PinnedBottom() {
+		h.view.Transcript.ScrollToBottom()
+	}
+	h.streaming = true
+	h.lastFailedAssistant = nil
+	h.view.Wait.Start("")
+	h.refreshTracker()
+	h.refreshMissionOffer()
+	h.syncGroupState()
+	h.engine.RequestRender()
+
+	if err := h.ensureRuntime(); err != nil {
+		if completion != nil {
+			_ = completion.Close()
+		}
+		h.streaming = false
+		h.view.Wait.Stop()
+		h.syncGroupState()
+		h.addNotice(chat.NoticeError, fmt.Sprintf("Failed to start agent: %v", err))
+		return
+	}
+	if h.reminders != nil {
+		h.reminders.RequeueProvider(reminder.ProviderEnvironment)
+	}
+	msg := h.reminders.PrepareInput(core.UserMessage(prompt, nil))
+	if err := h.runtime.SendInput(runtime.PendingInput{
+		Message:     msg,
+		FromUser:    true,
+		Synthetic:   true,
+		Completion:  completion,
+		RecallQuery: display,
+	}); err != nil {
+		if completion != nil {
+			_ = completion.Close()
+		}
+		h.streaming = false
+		h.view.Wait.Stop()
+		h.syncGroupState()
+		h.addNotice(chat.NoticeError, fmt.Sprintf("Failed to send message: %v", err))
+	}
+}
+
+// Interrupt cancels the active turn, autopilot decision, branch summary, or manual compaction.
+func (h *Host) Interrupt() {
+	if h.compacting {
+		h.cancelCompaction()
+		h.drainPendingQueue()
+		if h.engine != nil {
+			h.engine.RequestRender()
+		}
+		return
+	}
+	if h.branchSummarizing {
+		h.cancelBranchSummary()
+		h.drainPendingQueue()
+		if h.engine != nil {
+			h.engine.RequestRender()
+		}
+		return
+	}
+	if h.autopilotDeciding {
+		h.cancelAutopilot()
+		h.pauseMission()
+		h.engine.RequestRender()
+		return
+	}
+	if !h.streaming {
+		if h.view != nil && h.view.Composer != nil && h.view.Composer.Text() == "" &&
+			strings.TrimSpace(h.autoPilot.Mission) != "" && !h.autopilotOfferDismissed {
+			h.autopilotOfferDismissed = true
+			h.refreshMissionOffer()
+			h.engine.RequestRender()
+		}
+		return
+	}
+	if h.runtime == nil {
+		return
+	}
+	h.cancelAutopilot()
+	h.pauseMission()
+	receipt := h.runtime.Cancel()
+	if h.activeAssistant != nil {
+		h.activeAssistant.Finish(true)
+		h.activeAssistant = nil
+	}
+	for id, tc := range h.activeTools {
+		tc.SetAwaitingApproval(false)
+		tc.SetResult("interrupted", true, nil)
+		delete(h.activeTools, id)
+	}
+	h.streaming = false
+	h.restoreThinkingKeywordOverride()
+	h.view.Wait.Stop()
+	h.refreshTracker()
+	h.refreshMissionOffer()
+	h.syncGroupState()
+	if receipt == nil {
+		h.drainPendingQueue()
+	}
+	h.engine.RequestRender()
+}
+
+func (h *Host) ensureRuntime() error {
+	if h.runtime.Active() {
+		if !h.runtimeNeedsReload() {
+			h.syncAutoSkill()
+			return nil
+		}
+		h.stopPumps()
+		_ = h.runtime.Stop(context.Background())
+	}
+	h.reconfigureAgentTool()
+	h.rebuildAutopilotJudge()
+	params := h.buildRuntimeParams()
+	h.agentDisabledToolsSig = h.disabledToolsSignature()
+	h.agentAutoMemory = h.currentAutoMemoryConfig()
+	h.agentReloadPending = false
+	if h.session != nil {
+		proj := h.session.Snapshot()
+		if proj.HasMessages() {
+			if _, err := h.runtime.Resume(params); err != nil {
+				return err
+			}
+			h.wireAutoSkill(params)
+			goto startPumps
+		}
+	}
+	if err := h.runtime.Start(params, nil); err != nil {
+		return err
+	}
+	h.wireAutoSkill(params)
+startPumps:
+	h.startOutboxPump(h.runtime.Outbox())
+	h.startPermissionPump(h.runtime.PermissionGate())
+	return nil
+}
+
+func (h *Host) buildRuntimeParams() runtime.BuildParams {
+	params := h.promptParams()
+	params.MaxTokens = h.sessionMaxOutput()
+
+	sessionID := ""
+	if h.session != nil {
+		sessionID = h.session.ID()
+	}
+	if h.settings != nil {
+		params.CompactionPolicy = h.settings.Compaction
+		params.StreamFirstChunkTimeout = firstValidDuration(
+			setting.Getenv("STREAM_FIRST_CHUNK_TIMEOUT"),
+			h.settings.StreamFirstChunkTimeout(),
+		)
+		params.StreamIdleTimeout = firstValidDuration(
+			setting.Getenv("STREAM_IDLE_TIMEOUT"),
+			h.settings.StreamIdleTimeout(),
+		)
+	}
+	policy := runtime.PermissionPolicy{
+		Settings: h.settings,
+		Session:  h.sessionPerms,
+	}
+
+	params.SessionID = sessionID
+	params.Provider = h.provider
+	if h.currentModel != nil {
+		params.ModelID = h.currentModel.ModelID
+	}
+	params.ThinkingEffort = h.effectiveThinkingEffort()
+	params.CWDFunc = func() string {
+		if rt := h.autopilotSnap.Load(); rt != nil && rt.cwd != "" {
+			return rt.cwd
+		}
+		return h.cwd
+	}
+	params.Tasks = h.tasks
+	params.Plugins = h.plugins
+	if h.runtime != nil {
+		params.PluginRoot = h.runtime.PluginRoot
+	}
+	params.Recording = h.session
+	params.FileCache = h.fileCache
+	params.FileViews = h.fileViews
+	params.PermissionRules = policy.Decide
+	params.CanApproveByHook = policy.CanApproveByHook
+	rec := h.session
+	params.PermissionJudge = func(ctx context.Context, name string, args map[string]any, reason string) runtime.PermJudgeResult {
+		rt := h.autopilotSnap.Load()
+		if rt == nil || rt.sessionID != params.SessionID || rt.judge == nil {
+			return runtime.PermJudgeResult{}
+		}
+		current := func() bool { return h.autopilotSnap.Load() == rt && h.autopilotEngaged() }
+		return policy.Judge(ctx, name, args, reason, runtime.JudgeSnapshot{
+			Engaged:        h.autopilotEngaged(),
+			Enabled:        rt.cfg.Steers.PermissionOn(),
+			CWD:            rt.cwd,
+			UnderGit:       rt.underGit,
+			Intent:         rt.intent(),
+			Current:        current,
+			MissionCurrent: func() bool { return rt.cfg.MissionState == setting.MissionRunning && current() },
+			Judge:          rt.judge.ReviewToolCall,
+			Observe:        h.recordJudgeDecision,
+			Recording:      rec,
+		})
+	}
+	params.BashPromptResponder = func(ctx context.Context) tool.BashPromptResponder {
+		if !h.autopilotEngaged() || !h.liveAutopilotConfig().Steers.BashPrompt {
+			return nil
+		}
+		return hostBashPromptResponder{host: h, recording: rec, sessionID: params.SessionID}
+	}
+	params.AskUser = h.askUserQuestion
+	params.OnStep = h.drainMidTurnQueue
+	params.ToolActivity = func(toolCallID, msg string) {
+		if h.engine == nil || toolCallID == "" {
+			return
+		}
+		h.engine.Update(func() {
+			if tc, ok := h.activeTools[toolCallID]; ok {
+				tc.AppendActivity(msg)
+				h.engine.RequestRender()
+			}
+		})
+	}
+	if h.hooks != nil {
+		if h.session != nil {
+			h.hooks.SetSession(h.session.ID(), h.session.Path())
+		}
+		apphook.Bind(h.hooks, params.Provider, h.session, params.ModelID)
+		params.HookEngine = h.hooks
+	}
+	if h.skills != nil && h.session != nil {
+		providerName := ""
+		if params.Provider != nil {
+			providerName = params.Provider.Name()
+		}
+		recorder := session.NewRecorder(h.session, providerName)
+		h.skills.SetStateChangeObserver(recorder.RecordSkillStateChange)
+	}
+	if h.sessions != nil && sessionID != "" {
+		params.ResultFilter = runtime.ToolOutputPolicy{Store: h.sessions, SessionID: sessionID}.Filter
+	}
+	return params
+}
+
+func (h *Host) startOutboxPump(outbox <-chan core.Event) {
+	if h.outboxCancel != nil {
+		h.outboxCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	h.outboxCancel = cancel
+	h.activeOutbox = outbox
+
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case ev, ok := <-outbox:
+				if !ok {
+					h.engine.Update(func() {
+						h.applyOutboxBatch(outbox, nil, true)
+					})
+					return
+				}
+				// Greedily coalesce buffered non-terminal events into a single UI update.
+				batch := []core.Event{ev}
+				if !isTerminalOutboxEvent(ev) {
+					for len(batch) < 64 {
+						select {
+						case next, ok := <-outbox:
+							if !ok {
+								events := batch
+								h.engine.Update(func() {
+									h.applyOutboxBatch(outbox, events, true)
+								})
+								return
+							}
+							batch = append(batch, next)
+							if isTerminalOutboxEvent(next) {
+								goto flush
+							}
+						default:
+							goto flush
+						}
+					}
+				}
+			flush:
+				events := batch
+				h.engine.Update(func() {
+					h.applyOutboxBatch(outbox, events, false)
+				})
+			}
+		}
+	}()
+}
+
+func (h *Host) applyOutboxBatch(outbox <-chan core.Event, events []core.Event, closed bool) {
+	if outbox != nil && (outbox != h.activeOutbox || (h.currentOutbox() != nil && outbox != h.currentOutbox())) {
+		for _, item := range events {
+			if end, ok := item.(core.TurnEnded); ok && end.Result.Finalization != nil {
+				end.Result.Finalization.Acknowledge(errors.New("agent outbox replaced before terminal handling"))
+			}
+		}
+		return
+	}
+	dirty := false
+	for _, item := range events {
+		if h.applyOutboxEvent(item) {
+			dirty = true
+		}
+	}
+	if closed {
+		h.finishStreaming(nil, core.Result{}, false)
+		dirty = true
+	}
+	if dirty {
+		h.engine.RequestRender()
+	}
+}
+
+func isTerminalOutboxEvent(ev core.Event) bool {
+	switch ev.(type) {
+	case core.TurnEnded, core.AgentStopped, core.Compacted:
+		return true
+	}
+	return false
+}
+
+func (h *Host) applyOutboxEvent(ev core.Event) bool {
+	switch e := ev.(type) {
+	case sdkagent.InferenceStart:
+		h.streaming = true
+		if e.Attempt > 1 && h.lastFailedAssistant != nil {
+			h.view.Document.Remove(h.lastFailedAssistant)
+			h.lastFailedAssistant = nil
+		}
+		label := ""
+		if e.Attempt > 1 {
+			label = fmt.Sprintf("Retrying · attempt %d", e.Attempt)
+		}
+		h.view.Wait.Start(label)
+		am := chat.NewAssistantMessage(h.thinking)
+		h.activeAssistant = am
+		h.allAssistants = append(h.allAssistants, am)
+		h.view.Document.Append(am)
+		return true
+
+	case sdkagent.InferenceUpdate:
+		return h.applyStreamChunk(e.Delta)
+
+	case sdkagent.InferenceEnd:
+		if h.activeAssistant != nil {
+			h.activeAssistant.Finish(false)
+			if h.activeAssistant.Empty() {
+				h.view.Document.Remove(h.activeAssistant)
+			} else if e.Err != nil && !errors.Is(e.Err, context.Canceled) {
+				// Remember failed attempt output so a retry replaces it cleanly.
+				h.lastFailedAssistant = h.activeAssistant
+			} else {
+				h.lastFailedAssistant = nil
+			}
+			h.activeAssistant = nil
+		}
+		if e.Err == nil && h.streaming && e.Response != nil {
+			h.recordInferenceUsage(e.Response)
+			colors := h.agentColors()
+			for _, tc := range e.Response.ToolCalls() {
+				h.reserveAgentCallIdentity(tc.ID, tc.Name, string(tc.Input))
+				node := chat.NewToolCall(tc.ID, tc.Name, string(tc.Input), h.bashPreviewLines, h.agentPreviewLines)
+				node.SetExpanded(h.expanded)
+				node.SetAutoMemoryStore(h.autoMemoryStore())
+				node.SetMemberColors(h.grp.colors)
+				if h.promptActive() {
+					node.SetDockedModalActive(true)
+				}
+				if tool.IsAgentToolName(tc.Name) {
+					node.SetAgentContext(h.agentIdentities, colors)
+				}
+				h.activeTools[tc.ID] = node
+				h.allTools = append(h.allTools, node)
+				h.view.Document.Append(node)
+			}
+			if len(h.activeTools) > 0 {
+				h.view.Wait.Stop()
+			}
+		}
+		h.refreshStatus()
+
+	case sdkagent.ToolStart:
+		if tc, ok := h.activeTools[e.ID]; ok && e.Args != "" {
+			tc.SetInput(e.Args)
+		}
+
+	case sdkagent.ToolUpdate:
+		if tc, ok := h.activeTools[e.ID]; ok {
+			switch details := e.Partial.Details.(type) {
+			case toolresult.BashDetails:
+				tc.SetProgress(chat.ToolProgress{
+					ShellLabel:    details.ShellLabel,
+					Counter:       e.Partial.Content.Text(),
+					Tail:          details.Tail,
+					LineCount:     details.LineCount,
+					TailTruncated: details.TailTruncated,
+				})
+			case toolresult.AgentDetails:
+				h.bindAgentResultIdentity(e.ID, details)
+				tc.SetAgentContext(h.agentIdentities, h.agentColors())
+			}
+		}
+
+	case sdkagent.ToolEnd:
+		decision := h.takeJudgeDecision(e.ID)
+		if e.Name == tool.ToolSkill {
+			h.skillUsedThisTurn = true
+		}
+		resContent := sdkagent.ResultContent(e.Result, e.Err)
+		content := resContent.Text()
+		h.bindAgentResultIdentity(e.ID, e.Result.Details)
+		if tc, ok := h.activeTools[e.ID]; ok {
+			if decision != nil {
+				tc.SetDecision(decision)
+			}
+			if tool.IsAgentToolName(e.Name) {
+				tc.SetAgentContext(h.agentIdentities, h.agentColors())
+			}
+			tc.SetResult(content, e.Err != nil, e.Result.Details)
+			if imgs := chat.ExtractContentImages(resContent); len(imgs) > 0 {
+				tc.SetImages(imgs)
+			}
+			delete(h.activeTools, e.ID)
+		}
+		tr := core.ToolResult{
+			ToolCallID: e.ID,
+			ToolName:   e.Name,
+			Content:    resContent,
+			IsError:    e.Err != nil,
+		}
+		sideEffect := tool.PopSideEffect(e.ID)
+		runtime.PostTool(tr, sideEffect, h.hooks, runtime.WorkspaceCallbacks{
+			ChangeCwd: h.reloadWorkspaceOnCwdChange,
+			ReloadPersonas: func(filePath string) {
+				if h.personas != nil && persona.IsPersonaFile(h.cwd, filePath) {
+					h.personas.Reload()
+					h.applyPersonaSkills()
+					h.applyPersonaAgents()
+					h.reconfigureAgentTool()
+				}
+			},
+			TouchFile: func(path string) {
+				if h.fileCache != nil {
+					h.fileCache.Touch(path)
+				}
+			},
+		})
+
+	case sdkagent.CompactionStart:
+		h.view.Wait.Start("Compacting context…")
+
+	case sdkagent.CompactionEnd:
+		h.view.Wait.Stop()
+
+	case core.Compacted:
+		h.compacting = false
+		h.compactCancel = nil
+		h.view.Wait.Stop()
+		runtime.PostCompact(e, h.hooks, h.reminders, h.fileCache, func() {
+			h.refreshMemoryContext(h.cwd, "post_compact")
+		})
+		h.contextTokens = 0
+		h.compressions++
+		h.refreshStatus()
+		h.addNotice(chat.NoticeInfo, "Conversation compacted.")
+		h.drainIdleQueues()
+
+	case runtime.MemoryRecalled:
+		if titles := chat.RecallTitlesFromIDs(e.NoteIDs); len(titles) > 0 {
+			h.view.Document.Append(chat.NewMemoryRecallNotice(titles, true))
+			if h.view.Transcript.PinnedBottom() {
+				h.view.Transcript.ScrollToBottom()
+			}
+		}
+
+	case core.TurnEnded:
+		if h.runtime != nil {
+			h.runtime.SetPluginRoot("")
+		}
+		if e.Result.Finalization != nil {
+			e.Result.Finalization.Acknowledge(core.ErrTurnCompleted)
+		}
+		flowOwned := h.finishFlowMain(e.Result, nil)
+		if e.Result.StopReason == core.StopError && e.Result.StopDetail != "" {
+			h.addNotice(chat.NoticeError, e.Result.StopDetail)
+		}
+		var stopErr error
+		if e.Result.StopReason == core.StopCanceled {
+			stopErr = context.Canceled
+		}
+		h.autopilotRecoveries = 0
+		h.autopilotOfferDismissed = false
+		h.finishStreaming(stopErr, e.Result, flowOwned)
+
+	case core.AgentStopped:
+		if h.runtime != nil {
+			h.runtime.SetPluginRoot("")
+		}
+		if h.compacting && h.compactCancel == nil {
+			h.compacting = false
+			h.view.Wait.Stop()
+		}
+		h.failFlowMain(e.Err)
+		if e.Err != nil && !errors.Is(e.Err, context.Canceled) {
+			h.fireStopFailureHook(e.Err)
+		}
+		h.finishStreaming(e.Err, core.Result{}, false)
+		if e.Err != nil && !errors.Is(e.Err, context.Canceled) {
+			h.autopilotRecover(e.Err)
+		}
+	}
+	return true
+}
+
+func (h *Host) applyStreamChunk(ev ai.Event) bool {
+	if !h.streaming || h.activeAssistant == nil {
+		return false
+	}
+	switch ev.Type {
+	case ai.EventProgress:
+		if ev.Progress != nil && ev.Progress.ToolName != "" {
+			return h.view.Wait.StartProgress(chat.FormatToolProgressLabel(ev.Progress.ToolName), ev.Progress.InputBytes)
+		}
+	case ai.EventBlockDelta:
+		if ev.Block.Text == "" {
+			return false
+		}
+		changed := false
+		switch ev.Block.Type {
+		case ai.BlockThinking:
+			if h.view.Wait.HasExplicitLabel() {
+				h.view.Wait.Start("")
+				changed = true
+			}
+			if h.activeAssistant.AppendThinking(ev.Block.Text) {
+				changed = true
+			}
+		default:
+			h.view.Wait.Stop()
+			h.activeAssistant.AppendText(ev.Block.Text)
+			changed = true
+		}
+		if changed && h.view.Transcript != nil && !h.view.Transcript.PinnedBottom() {
+			h.refreshStatus()
+		}
+		return changed
+	}
+	return false
+}
+
+func (h *Host) recordInferenceUsage(resp *ai.Response) {
+	if resp == nil {
+		return
+	}
+	h.contextTokens = resp.Usage.Total()
+	if h.currentModel != nil {
+		if c, ok := llm.EstimateCost(h.currentModel.Provider, h.currentModel.AuthMethod, h.currentModel.ModelID, resp.Usage); ok {
+			h.cost = h.cost.Add(c)
+		}
+	}
+}
+
+func (h *Host) finishStreaming(stopErr error, result core.Result, flowOwned bool) {
+	if h.activeAssistant != nil {
+		h.activeAssistant.Finish(false)
+		h.activeAssistant = nil
+	}
+	if len(h.activeTools) > 0 {
+		reason := "interrupted"
+		if stopErr != nil && !errors.Is(stopErr, context.Canceled) {
+			reason = stopErr.Error()
+		}
+		for id, tc := range h.activeTools {
+			tc.SetAwaitingApproval(false)
+			tc.SetResult(reason, true, nil)
+			delete(h.activeTools, id)
+		}
+	}
+	h.streaming = false
+	h.restoreThinkingKeywordOverride()
+	h.view.Wait.Stop()
+	if stopErr != nil && !errors.Is(stopErr, context.Canceled) {
+		h.addNotice(chat.NoticeError, stopErr.Error())
+	}
+	if stopErr == nil && h.tracker != nil && h.tracker.AllMarkedCompleted() &&
+		!slices.ContainsFunc(h.tracker.List(), func(item *todo.Item) bool {
+			return !h.taskCompletionShown(todo.BackgroundTaskID(item))
+		}) {
+		h.tracker.Reset()
+	}
+	h.refreshTracker()
+	h.syncGroupState()
+	h.refreshStatus()
+	h.refreshSubscriptionUsageAfterTurn()
+	if h.showGitBar {
+		h.pollGitBarAsync()
+	}
+	if flowOwned || h.flowMainCapturing() {
+		h.startFlowMainNode()
+		return
+	}
+	if stopErr == nil {
+		h.showStopNotice(result)
+	}
+	// Drain next queued follow-up prompt or scheduled cron job when turn completed cleanly.
+	if stopErr == nil && h.drainIdleQueues() {
+		return
+	}
+	if result.StopReason == core.StopCanceled && h.drainPendingQueue() {
+		return
+	}
+	if stopErr == nil && result.StopReason != "" {
+		if h.autopilotContinue(result) {
+			return
+		}
+		h.runTurnIdleHooks(result)
+		return
+	}
+	h.refreshMissionOffer()
+}
+
+func (h *Host) drainPendingQueue() bool {
+	if h.foregroundBusy() {
+		return false
+	}
+	item, ok := h.pendingQueue.shift()
+	if !ok {
+		return false
+	}
+	h.restoreQueuedImages(item.images)
+	h.refreshQueuePreview()
+	h.submitQueued(item.text)
+	return true
+}
+
+func (h *Host) drainIdleQueues() bool {
+	if h.foregroundBusy() {
+		return false
+	}
+	if h.drainPendingQueue() {
+		return true
+	}
+	if h.drainCronQueue() {
+		return true
+	}
+	return h.drainAsyncHookQueue()
+}
+
+func (h *Host) detectThinkingKeywords(input string) {
+	if h.provider == nil || h.currentModel == nil {
+		return
+	}
+	efforts := llm.ThinkingEffortsForModel(h.provider, h.store, h.currentModel)
+	if len(efforts) == 0 {
+		return
+	}
+	lower := strings.ToLower(input)
+	targetIdx := -1
+	switch {
+	case strings.Contains(lower, "ultrathink"),
+		strings.Contains(lower, "think really hard"),
+		strings.Contains(lower, "think super hard"),
+		strings.Contains(lower, "maximum thinking"):
+		targetIdx = len(efforts) - 1
+	case strings.Contains(lower, "think harder"),
+		strings.Contains(lower, "think hard"),
+		strings.Contains(lower, "think deeply"),
+		strings.Contains(lower, "think carefully"):
+		if len(efforts) >= 2 {
+			targetIdx = len(efforts) - 2
+		}
+	}
+	if targetIdx < 0 {
+		return
+	}
+	// Never downgrade an already-higher thinking effort; keyword bumps only
+	// raise effort for the current turn and restore afterward.
+	curEffort := h.effectiveThinkingEffort()
+	curIdx := slices.IndexFunc(efforts, func(e string) bool { return strings.EqualFold(e, curEffort) })
+	if curIdx >= targetIdx {
+		return
+	}
+	if !h.thinkingKeywordActive {
+		h.thinkingKeywordPrev = curEffort
+		h.thinkingKeywordActive = true
+	}
+	h.applyThinkingEffort(efforts[targetIdx], false)
+}

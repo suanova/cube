@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -43,29 +42,8 @@ func (t *WebFetchTool) Execute(ctx context.Context, params map[string]any, cwd s
 		format = f
 	}
 
-	// Create HTTP client with SSRF protection, timeout, and redirect validation
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				host = addr
-			}
-			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-			if err != nil {
-				return nil, err
-			}
-			for _, ip := range ips {
-				if ip.IP.IsLoopback() || ip.IP.IsPrivate() || ip.IP.IsLinkLocalUnicast() || ip.IP.IsLinkLocalMulticast() {
-					return nil, fmt.Errorf("blocked: request to private/internal address %s", ip.IP)
-				}
-			}
-			dialAddr := addr
-			if port != "" {
-				dialAddr = net.JoinHostPort(host, port)
-			}
-			return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, network, dialAddr)
-		},
-	}
+	transport := newWebFetchTransport()
+	defer transport.CloseIdleConnections()
 	client := &http.Client{
 		Transport: transport,
 		Timeout:   httpTimeout,
@@ -87,7 +65,7 @@ func (t *WebFetchTool) Execute(ctx context.Context, params map[string]any, cwd s
 	}
 
 	// Set user agent
-	req.Header.Set("User-Agent", "San/1.0")
+	req.Header.Set("User-Agent", "Cube/1.0")
 
 	// Execute request
 	resp, err := client.Do(req)

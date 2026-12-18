@@ -1,14 +1,19 @@
 package core
 
 import (
+	"github.com/genai-io/sdk-go/pkg/ai"
+
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 )
 
 // NewMessageID returns a fresh short hex identifier for a Message.
@@ -21,19 +26,49 @@ func NewMessageID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// Role identifies who produced a message in the conversation.
+// ChatRole says who put a row on the screen, which is a different question
+// from who spoke in the conversation and has a different answer set.
 //
-// A tool result is a RoleUser message carrying a non-nil ToolResult — that is
-// the wire shape every provider expects (tool_result blocks ride inside a
-// user turn), so it is also how we hold them in history. Distinguish a
-// tool-result turn from a user-typed turn by ToolResult != nil, never by Role.
-type Role string
+// The conversation has two producers, the person and the model, and that is
+// ai.Role. The interface has three: San writes rows of its own — a notice, a
+// status line, the summary shown after a compaction — that the model must
+// never see. Modelling that as a third ai.Role would put messages the model
+// cannot be shown into the type the model is sent, and leave every consumer
+// remembering that a role might not be one.
+//
+// A tool result is a ChatUser row carrying a non-nil ToolResult, which is the
+// wire shape every provider expects. Tell it from a typed turn by
+// ToolResult != nil, never by the role.
+type ChatRole string
 
 const (
-	RoleUser      Role = "user"
-	RoleAssistant Role = "assistant"
-	RoleNotice    Role = "notice"
+	ChatUser      ChatRole = "user"
+	ChatAssistant ChatRole = "assistant"
+	// ChatNotice is San talking to the person. It never reaches a model.
+	ChatNotice ChatRole = "notice"
 )
+
+// AIRole is the conversation role this row maps to. A notice has none: it is
+// not a turn, which is why ToAI drops it rather than translating it.
+func (r ChatRole) AIRole() (ai.Role, bool) {
+	switch r {
+	case ChatUser:
+		return ai.RoleUser, true
+	case ChatAssistant:
+		return ai.RoleAssistant, true
+	}
+	return "", false
+}
+
+// Inbound is a control signal on an agent's inbox, acted on between turns on
+// the agent's own goroutine. Messages do not ride here: Append queues them.
+//
+// Whole-run shutdown uses SigStop or Run's context; Cancel only cancels a turn.
+type Inbound struct {
+	Signal Signal
+	// Compaction carries SigCompact's deferred replacement.
+	Compaction *Compaction
+}
 
 // Signal represents control signals sent through channels.
 type Signal string
@@ -46,44 +81,26 @@ const (
 	SigCompact Signal = "compact"
 )
 
-// Message is the wire/agent-chain message: the unit the LLM provider and the
-// agent run loop exchange, append to history, and persist. It holds no
-// UI/display state — for the rendered TUI view-model, see ChatMessage.
-type Message struct {
-	ID             string  `json:"id,omitempty"`
-	Role           Role    `json:"role"`
-	Content        string  `json:"content,omitempty"`
-	DisplayContent string  `json:"display_content,omitempty"`
-	Images         []Image `json:"images,omitempty"`
-	// Reasoning is carried in one of two provider shapes; they are mutually
-	// exclusive on a given message.
-	//
-	// Thinking is the human-readable reasoning text shown in the UI. Nearly
-	// every reasoning provider populates it (Anthropic; DeepSeek/Alibaba/
-	// Moonshot/BigModel/Ollama via OpenAI-compat; OpenAI's reasoning summary).
-	//
-	// The other two carry provider-specific state for replaying reasoning on
-	// the next turn:
-	//   - ThinkingSignature: Anthropic's opaque token, paired with Thinking to
-	//     replay that one thinking block verbatim.
-	//   - Reasoning: OpenAI ChatGPT subscription (stateless store=false) —
-	//     ordered {id, encrypted_content} items echoed back before each
-	//     function_call. Here Thinking is display-only, not replayed.
-	Thinking          string          `json:"thinking,omitempty"`
-	ThinkingSignature string          `json:"thinking_signature,omitempty"`
-	Reasoning         []ReasoningItem `json:"reasoning,omitempty"`
-	ToolCalls         []ToolCall      `json:"tool_calls,omitempty"`
-	ToolResult        *ToolResult     `json:"tool_result,omitempty"`
-	Signal            Signal          `json:"-"`
-}
+// Message is the conversation, and it is the SDK's — one ordered sequence of
+// blocks, in the order the model produced them, which is the order every
+// protocol wants them replayed. San's own flat fields live on ChatMessage,
+// where the interface reads them; the conversion between the two is ToMessage.
+type Message = ai.Message
 
-// ReviewDecision is the auto-review judge's display-only outcome for one
+// JudgeDecision is the autopilot judge's display-only outcome for one
 // gray-zone tool call: whether it was auto-approved (vs. escalated to the user)
 // and the judge's one-sentence reason. Rendered inline under the tool call it
 // annotates; never persisted or sent to the provider.
-type ReviewDecision struct {
+type JudgeDecision struct {
 	Approved bool
 	Reason   string
+}
+
+// AutoMemoryRecallNotice is display-only context for a delivered Auto Memory recall.
+type AutoMemoryRecallNotice struct {
+	AfterMessageID string   `json:"afterMessageId"`
+	Titles         []string `json:"titles"`
+	Compact        bool     `json:"compact,omitempty"`
 }
 
 // ChatMessage is the TUI view-model for one conversation entry: the same
@@ -100,25 +117,38 @@ type ChatMessage struct {
 	// across saves of the same message — empty IDs would trigger re-appends
 	// of the entire conversation on every persist.
 	ID                string
-	Role              Role
+	Role              ChatRole
 	Content           string
 	DisplayContent    string
 	Thinking          string
 	ThinkingSignature string
-	Images            []Image
+	// Reasoning is the opaque state a Responses model must have echoed back.
+	// It is unreadable and never drawn — it is here because a conversation
+	// that goes through the view and back must come out whole, and before
+	// this field it did not.
+	Reasoning         []ReasoningItem
+	Images            []Attachment
 	ToolCalls         []ToolCall
 	ToolResult        *ToolResult
 	ToolCallsExpanded bool // UI: the assistant's tool-call block is expanded
 	Expanded          bool // UI: the tool-result block is expanded
 
-	// Decision is the auto-review judge's decision for the tool call this message
-	// carries the result of — set only on a RoleUser/ToolResult message whose
+	// ToolDetails is the structured form of what a tool produced — the diff
+	// behind an edit, the exit code behind a command — kept so the interface
+	// can draw more than the text the model was given. The model never sees
+	// it, which is why it is here and not on ToolResult: a field the
+	// conversation carries is a field a provider is sent.
+	ToolDetails any
+
+	// Decision is the autopilot judge's decision for the tool call this message
+	// carries the result of — set only on a ai.RoleUser/ToolResult message whose
 	// call was judged, so the renderer can draw the decision inline under the
 	// tool call. Display-only: dropped by ToMessage, never persisted.
-	Decision *ReviewDecision
+	Decision *JudgeDecision
 
 	// AutopilotNote, when set, marks a user message the copilot produced — a
-	// continuation ("2/5") or a rewrite ("refined") — and the renderer hangs a
+	// continuation ("2/5") or a rewrite ("refined") — or the /goal echo that
+	// handed it the wheel ("goal set"), and the renderer hangs a
 	// green "⎿ autopilot · <note>" annotation under its "❭" line to show the
 	// copilot typed it. Display-only: dropped by ToMessage, never persisted.
 	AutopilotNote string
@@ -126,7 +156,9 @@ type ChatMessage struct {
 	// AgentNotice marks a RoleNotice that carries a message from a background
 	// agent (a subagent completion or an interim report) rather than a plain
 	// system notice, so the renderer styles it distinctly. Display-only.
-	AgentNotice bool
+	AgentNotice            bool
+	AutoMemoryUpdated      bool
+	AutoMemoryRecallNotice *AutoMemoryRecallNotice
 
 	// Streaming-commit progress. While an assistant message streams, completed
 	// markdown blocks are flushed to native scrollback (tea.Println) as they
@@ -139,6 +171,21 @@ type ChatMessage struct {
 	ThinkingCommittedLen int  // bytes of Thinking already flushed to scrollback
 	BulletEmitted        bool // the "● " content marker has already been emitted
 	ThinkingEmitted      bool // the "✦ " thinking marker has already been emitted
+
+	// Reasoning time, first thinking delta to latest (see AppendThinking).
+	// Shown as "Thought for 3.2s" in collapsed mode. Not persisted.
+	ThinkingStartedAt time.Time
+	ThinkingDuration  time.Duration
+}
+
+// AppendThinking appends a reasoning delta and updates the reasoning time, so
+// no caller has to stop a timer when reasoning ends.
+func (m *ChatMessage) AppendThinking(delta string, now time.Time) {
+	if m.ThinkingStartedAt.IsZero() {
+		m.ThinkingStartedAt = now
+	}
+	m.Thinking += delta
+	m.ThinkingDuration = now.Sub(m.ThinkingStartedAt)
 }
 
 // ResetStreamCommit clears the streaming-commit progress so the message renders
@@ -156,119 +203,203 @@ func (m *ChatMessage) ResetStreamCommit() {
 // consume the result without aliasing conv's copy. This is the single Chat →
 // Message field mapping — every converter (provider, transcript) routes through
 // it so a new field can never be forgotten in one path.
-func (c ChatMessage) ToMessage() Message {
-	msg := Message{
-		ID:                c.ID,
-		Role:              c.Role,
-		Content:           c.Content,
-		DisplayContent:    c.DisplayContent,
-		Images:            c.Images,
-		Thinking:          c.Thinking,
-		ThinkingSignature: c.ThinkingSignature,
-		ToolCalls:         c.ToolCalls,
+//
+// A notice is not a turn and has no conversation role, so it converts to
+// nothing and says so. Callers that were filtering notices by role now ask
+// here instead, which is the one place that knows.
+func (c ChatMessage) ToMessage() (Message, bool) {
+	role, ok := c.Role.AIRole()
+	if !ok {
+		return Message{}, false
 	}
 	if c.ToolResult != nil {
-		tr := *c.ToolResult
-		msg.ToolResult = &tr
+		msg := ToolResultMessage(*c.ToolResult)
+		msg.ID = c.ID
+		return msg, true
 	}
-	return msg
+	msg := Message{ID: c.ID, Role: role}
+	if role == ai.RoleAssistant {
+		msg.Content = c.assistantContent()
+	} else {
+		msg.Content = c.userContent()
+	}
+	return msg, true
 }
 
-// ToChat wraps a wire/agent Message as a fresh view-model with no display state
-// set (expand toggles collapsed, streaming offsets zero). The single Message →
-// Chat field mapping, mirroring ToMessage.
-func (m Message) ToChat() ChatMessage {
-	return ChatMessage{
-		ID:                m.ID,
-		Role:              m.Role,
-		Content:           m.Content,
-		DisplayContent:    m.DisplayContent,
-		Images:            m.Images,
-		Thinking:          m.Thinking,
-		ThinkingSignature: m.ThinkingSignature,
-		ToolCalls:         m.ToolCalls,
-		ToolResult:        m.ToolResult,
+// userContent keeps text and pictures in the order they were typed where the
+// row records one, which the [Image #N] tokens in DisplayContent are.
+func (c ChatMessage) userContent() ai.Content {
+	parts := InterleavedContentParts(c)
+	if parts == nil {
+		content := ai.TextContent(c.Content)
+		for _, img := range c.Images {
+			content = append(content, ai.ImageBlock(img.Image))
+		}
+		return content
 	}
+	content := make(ai.Content, 0, len(parts)+1)
+	matchedImages := 0
+	for _, part := range parts {
+		switch part.Type {
+		case ContentPartText:
+			if part.Text != "" {
+				content = append(content, ai.TextBlock(part.Text))
+			}
+		case ContentPartImage:
+			if part.Image != nil {
+				content = append(content, ai.ImageBlock(part.Image.Image))
+				matchedImages++
+			}
+		}
+	}
+	// DisplayContent positions the pasted images; Content may have extra model
+	// context (such as persistent image paths) that is intentionally not shown
+	// in the UI. Preserve that suffix when converting the row to a message.
+	plain := strings.TrimSpace(InlineImageTokenRe.ReplaceAllString(c.DisplayContent, ""))
+	if strings.HasPrefix(c.Content, plain) {
+		if suffix := c.Content[len(plain):]; suffix != "" {
+			content = append(content, ai.TextBlock(suffix))
+		}
+	}
+	// File references have no inline token, but still belong in the message.
+	for _, img := range c.Images[matchedImages:] {
+		content = append(content, ai.ImageBlock(img.Image))
+	}
+	return content
 }
 
-// Image represents an image attachment.
-type Image struct {
-	MediaType string `json:"media_type"`
-	Data      string `json:"data"`
-	FileName  string `json:"file_name"`
-	// Path is the absolute source path on disk, when the image came from a
-	// file. Empty for images that have no backing file (e.g. clipboard pastes).
+// assistantContent lays a model turn down in replay order: reasoning first —
+// Anthropic rejects a thinking block that does not lead, and a Responses call
+// whose reasoning item does not precede it — then the answer, then the calls.
+// Which of the reasoning the endpoint can take back is ai.Model's to decide.
+func (c ChatMessage) assistantContent() ai.Content {
+	content := make(ai.Content, 0, 2+len(c.Reasoning)+len(c.ToolCalls))
+	if c.Thinking != "" {
+		content = append(content, ai.ThinkingBlock(c.Thinking, c.ThinkingSignature))
+	}
+	for _, item := range c.Reasoning {
+		content = append(content, ai.ReasoningBlock(ai.ReasoningItem(item)))
+	}
+	if c.Content != "" {
+		content = append(content, ai.TextBlock(c.Content))
+	}
+	for _, call := range c.ToolCalls {
+		content = append(content, ai.ToolCallBlock(call))
+	}
+	return content
+}
+
+// ChatOf projects a conversation turn onto the flat fields the interface
+// reads, with no display state set. The mirror of ToMessage, and the reason
+// both live here: a block kind that gains a field has one place to gain it.
+//
+// A ChatMessage holds one tool result, so a turn answering several parallel
+// calls does not fit in one; ChatOf keeps the last result and ChatRowsOf is
+// the projection that keeps them all.
+func ChatOf(m Message) ChatMessage {
+	c := ChatMessage{ID: m.ID, Role: ChatRole(m.Role), Content: m.Text()}
+	for _, block := range m.Content {
+		switch block.Type {
+		case ai.BlockThinking:
+			c.Thinking += block.Text
+			if block.Signature != "" {
+				c.ThinkingSignature = block.Signature
+			}
+		case ai.BlockReasoning:
+			if block.Reasoning != nil {
+				c.Reasoning = append(c.Reasoning, ReasoningItem(*block.Reasoning))
+			}
+		case ai.BlockImage:
+			if block.Image != nil {
+				c.Images = append(c.Images, Attachment{Image: *block.Image})
+			}
+		case ai.BlockToolCall:
+			if block.ToolCall != nil {
+				c.ToolCalls = append(c.ToolCalls, *block.ToolCall)
+			}
+		case ai.BlockToolResult:
+			if block.ToolResult != nil {
+				tr := *block.ToolResult
+				c.ToolResult = &tr
+			}
+		}
+	}
+	return c
+}
+
+// ChatRowsOf projects a turn onto conversation rows: one per tool result, all
+// carrying the turn's ID, so a parallel-call answer is shown and persisted
+// whole. Every other turn is the single row ChatOf gives.
+func ChatRowsOf(m Message) []ChatMessage {
+	results := m.ToolResults()
+	if len(results) <= 1 {
+		return []ChatMessage{ChatOf(m)}
+	}
+	rows := make([]ChatMessage, 0, len(results))
+	for i := range results {
+		rows = append(rows, ChatMessage{ID: m.ID, Role: ChatRole(m.Role), ToolResult: &results[i]})
+	}
+	return rows
+}
+
+// Attachment is a picture a person attached, and where it came from.
+//
+// The picture itself is ai.Image — bytes and a media type — and that is all the
+// model is ever sent. Path is San's: the absolute source path when the file
+// came from disk, empty for a clipboard paste. It is provenance, a fact about
+// the act of attaching rather than about the image, which is why it lives out
+// here and not on the conversation.
+//
+// It buys two things. A model that cannot see pictures is handed a path to
+// open instead, and a pasted image is not written to a temp file twice.
+type Attachment struct {
+	ai.Image
 	Path string `json:"path,omitempty"`
-	Size int    `json:"size"`
 }
 
 // ToolCall represents a tool call from the model.
-type ToolCall struct {
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	Input            string `json:"input"`
-	ThoughtSignature []byte `json:"thought_signature,omitempty"` // Google Gemini: opaque signature to echo back
-}
+type ToolCall = ai.ToolCall
 
-// ReasoningItem is an opaque reasoning block emitted by a model and echoed back
-// on the next request. Used by OpenAI's stateless (store=false) ChatGPT
-// subscription backend, where a reasoning model's function_call must be preceded
-// by its reasoning item; EncryptedContent lets the model restore the reasoning
-// without server-side state.
-type ReasoningItem struct {
-	ID               string `json:"id"`
-	EncryptedContent string `json:"encrypted_content,omitempty"`
-	Summary          string `json:"summary,omitempty"`
-}
+// ReasoningItem is the SDK's: opaque provider reasoning state, replayed
+// untouched or a reasoning model starts over.
+type ReasoningItem = ai.ReasoningItem
 
-// ToolResult is the outcome of a tool execution.
-type ToolResult struct {
-	ToolCallID   string `json:"tool_call_id"`
-	ToolName     string `json:"tool_name,omitempty"`
-	Content      string `json:"content"`
-	IsError      bool   `json:"is_error,omitempty"`
-	HookResponse any    `json:"-"`
-	Details      any    `json:"-"`
-}
+// ToolResult is what a tool call came to say, as the model is told it. It is
+// ai.ToolResult: the same four things, with Content an ordered sequence rather
+// than a string, so a tool that looked at something can answer with it — a
+// screenshot, a rendered chart — on the protocols that carry one.
+type ToolResult = ai.ToolResult
 
 // --- Constructors ---
 
-// UserMessage creates a user message with optional images.
-func UserMessage(text string, images []Image) Message {
-	return Message{
-		Role:           RoleUser,
-		Content:        text,
-		DisplayContent: text,
-		Images:         images,
+// UserMessage creates a user turn: the text, then any pictures attached to it.
+func UserMessage(text string, images []Attachment) Message {
+	content := ai.TextContent(text)
+	for _, img := range images {
+		content = append(content, ai.ImageBlock(img.Image))
 	}
+	return Message{Role: ai.RoleUser, Content: content}
 }
 
-// AssistantMessage creates an assistant message.
+// AssistantMessage creates a model turn in replay order: what it thought,
+// what it said, then what it asked to run.
 func AssistantMessage(text, thinking string, calls []ToolCall) Message {
-	return Message{
-		Role:      RoleAssistant,
-		Content:   text,
-		Thinking:  thinking,
-		ToolCalls: calls,
+	content := make(ai.Content, 0, 2+len(calls))
+	if thinking != "" {
+		content = append(content, ai.ThinkingBlock(thinking, ""))
 	}
-}
-
-// ErrorResult creates an error ToolResult for a tool call.
-func ErrorResult(tc ToolCall, content string) *ToolResult {
-	return &ToolResult{
-		ToolCallID: tc.ID,
-		ToolName:   tc.Name,
-		Content:    content,
-		IsError:    true,
+	if text != "" {
+		content = append(content, ai.TextBlock(text))
 	}
+	for _, call := range calls {
+		content = append(content, ai.ToolCallBlock(call))
+	}
+	return Message{Role: ai.RoleAssistant, Content: content}
 }
 
 // ToolResultMessage creates a tool result message.
 func ToolResultMessage(result ToolResult) Message {
-	return Message{
-		Role:       RoleUser,
-		ToolResult: &result,
-	}
+	return ai.ToolResultsMessage(result)
 }
 
 // --- Utilities ---
@@ -292,10 +423,9 @@ const (
 )
 
 // stripSystemReminders removes the trailing run of harness <system-reminder>
-// blocks from user message content. AttachToContent always appends reminders
-// after the user's own text, so we peel whole blocks off the end: while the
-// right-trimmed content ends with a closing tag, cut back to the last opening
-// tag.
+// blocks from flattened user message text. Reminders follow the user's own
+// text, so we peel whole blocks off the end: while the right-trimmed content
+// ends with a closing tag, cut back to the last opening tag.
 //
 // Anchoring on the last *opening* tag (not a regex over the merged text) is
 // what makes this robust. A closing tag "</system-reminder>" never contains
@@ -322,122 +452,206 @@ func stripSystemReminders(content string) string {
 	return strings.TrimSpace(content)
 }
 
-// BuildConversationText converts messages to text, keeping harness
-// <system-reminder> content intact. Use it where the real prompt size matters
-// (e.g. conversation-growth estimation for proactive compaction), since the
-// reminders are part of what actually gets sent to the model.
-func BuildConversationText(msgs []Message) string {
-	return buildConversationText(msgs, false)
-}
-
-// BuildCompactionText is like BuildConversationText but strips the trailing
-// <system-reminder> blocks from each user message and drops messages that were
-// nothing but reminders. Use it for summarization: reminders re-emit fresh
-// after compaction, so the summary should capture only real conversation turns.
-func BuildCompactionText(msgs []Message) string {
-	return buildConversationText(msgs, true)
-}
-
-func buildConversationText(msgs []Message, stripReminders bool) string {
+// compactionUserText renders native user blocks in their original order. The
+// image bytes do not go to the summarizer, but the numbered markers preserve
+// which part of a request each picture belonged to; source paths in adjacent
+// text survive as well. Older image-only turns still get a marker.
+func compactionUserText(msg Message) string {
 	var sb strings.Builder
-	writeConversationText(&sb, msgs, stripReminders)
+	images := 0
+	for _, block := range msg.Content {
+		switch block.Type {
+		case ai.BlockText:
+			text := block.Text
+			// A harness reminder may be the last text block before an
+			// image, not the final block in the native message.
+			if strings.HasSuffix(strings.TrimSpace(text), systemReminderClose) {
+				text = stripSystemReminders(text)
+			}
+			sb.WriteString(text)
+		case ai.BlockImage:
+			images++
+			text := sb.String()
+			if len(text) > 0 && !strings.ContainsAny(text[len(text)-1:], " \t\r\n") {
+				sb.WriteByte(' ')
+			}
+			fmt.Fprintf(&sb, "[Image #%d]", images)
+		}
+	}
+	return stripSystemReminders(sb.String())
+}
+
+// CompactionTextOptions configures how PrepareCompactionText frames a
+// conversation for summarization.
+type CompactionTextOptions struct {
+	SplitTurn bool   // trailing messages in msgs are the prefix of an ongoing split turn
+	Focus     string // optional focus instruction (e.g. /compact <focus> or PreCompact hook)
+}
+
+// PrepareCompactionText formats msgs for a compaction call, separating any
+// leading prior compaction summary into <previous-summary> so subsequent
+// compactions merge incrementally instead of re-summarizing older summaries as
+// ordinary user turns. When opts.SplitTurn is true, the ongoing turn's prefix
+// is placed in <current-turn-prefix> so the summarizer does not speculate about
+// preserved later messages.
+func PrepareCompactionText(msgs []Message, opts CompactionTextOptions) (text string, incremental bool) {
+	var prevSummary string
+	rest := msgs
+	if len(msgs) > 0 && msgs[0].Role == ai.RoleUser && len(msgs[0].ToolResults()) == 0 {
+		first := strings.TrimSpace(compactionUserText(msgs[0]))
+		if IsCompactSummary(first) {
+			prevSummary = stripPriorSummaryTails(strings.TrimPrefix(first, CompactSummaryPrefix))
+			if prevSummary != "" {
+				incremental = true
+				rest = msgs[1:]
+			}
+		}
+	}
+
+	var priorMsgs, turnPrefix []Message
+	if opts.SplitTurn && len(rest) > 0 {
+		if turnStart := lastUserTurnStart(rest); turnStart >= 0 {
+			priorMsgs = rest[:turnStart]
+			turnPrefix = rest[turnStart:]
+		} else {
+			turnPrefix = rest
+		}
+	} else {
+		priorMsgs = rest
+	}
+
+	var sb strings.Builder
+	if incremental {
+		sb.WriteString("<previous-summary>\n")
+		sb.WriteString(prevSummary)
+		sb.WriteString("\n</previous-summary>\n\n")
+	}
+	if len(priorMsgs) > 0 || len(turnPrefix) == 0 {
+		sb.WriteString("<conversation>\n")
+		writeConversationEntries(&sb, priorMsgs)
+		sb.WriteString("</conversation>\n\n")
+	}
+	if len(turnPrefix) > 0 {
+		sb.WriteString("<current-turn-prefix>\n")
+		writeConversationEntries(&sb, turnPrefix)
+		sb.WriteString("</current-turn-prefix>\n\n")
+	}
+
+	if incremental {
+		sb.WriteString("Update `<previous-summary>` with the new information above. Output ONLY the updated briefing.")
+	} else {
+		sb.WriteString("Summarize the conversation above into a structured briefing. Output ONLY the briefing.")
+	}
+	if len(turnPrefix) > 0 {
+		sb.WriteString("\nNote: `<current-turn-prefix>` is the earlier portion of an ongoing turn whose later messages are preserved verbatim after this briefing. Summarize only what explicitly happened above; do not infer or recreate later messages.")
+	}
+	if focus := strings.TrimSpace(opts.Focus); focus != "" {
+		fmt.Fprintf(&sb, "\n\n**Important**: Focus the summary on: %s", focus)
+	}
+	return sb.String(), incremental
+}
+
+func lastUserTurnStart(msgs []Message) int {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == ai.RoleUser && len(msgs[i].ToolResults()) == 0 {
+			return i
+		}
+	}
+	return -1
+}
+
+// BuildCompactionText renders the conversation for summarization, stripping
+// the trailing <system-reminder> blocks from each user message and dropping
+// messages that were nothing but reminders: reminders re-emit fresh after a
+// compaction, so the summary should capture only real conversation turns.
+func BuildCompactionText(msgs []Message) string {
+	var sb strings.Builder
+	sb.WriteString("<conversation>\n")
+	writeConversationEntries(&sb, msgs)
+	sb.WriteString("</conversation>")
 	return sb.String()
 }
 
-// conversationTextLen returns the conversation text length without allocating it.
-// It shares the formatter with BuildConversationText to keep both results aligned.
-func conversationTextLen(msgs []Message) int {
-	var c lenCounter
-	writeConversationText(&c, msgs, false)
-	return int(c)
-}
+const (
+	compactToolResultMaxBytes  = 2000
+	compactToolResultHeadBytes = 800
+	compactToolCallMaxBytes    = 1000
+)
 
-// lenCounter counts bytes written without storing them.
-type lenCounter int
-
-func (c *lenCounter) Write(p []byte) (int, error) {
-	*c += lenCounter(len(p))
-	return len(p), nil
-}
-
-// writeConversationText renders plain text for conversation summarization.
-// Both builders and counters use it to produce matching output.
-func writeConversationText(w io.Writer, msgs []Message, stripReminders bool) {
-	io.WriteString(w, "Please summarize this coding conversation:\n\n")
-
+// writeConversationEntries renders plain text entries for conversation summarization.
+func writeConversationEntries(w io.Writer, msgs []Message) {
 	for _, msg := range msgs {
 		switch msg.Role {
-		case RoleUser:
-			if msg.ToolResult != nil {
-				content := msg.ToolResult.Content
-				if len(content) > 500 {
-					content = content[:500] + "...[truncated]"
+		case ai.RoleUser:
+			if results := msg.ToolResults(); len(results) > 0 {
+				for _, tr := range results {
+					fmt.Fprintf(w, "[Tool Result: %s]\n%s\n\n", tr.ToolName, clipHeadTail(tr.Content.Text(), compactToolResultMaxBytes, compactToolResultHeadBytes))
 				}
-				fmt.Fprintf(w, "[Tool Result: %s]\n%s\n\n", msg.ToolResult.ToolName, content)
 			} else {
-				content := msg.Content
-				if stripReminders {
-					content = stripSystemReminders(content)
-					if content == "" {
-						continue
-					}
+				content := compactionUserText(msg)
+				if content == "" {
+					continue
 				}
 				fmt.Fprintf(w, "User: %s\n\n", content)
 			}
 
-		case RoleAssistant:
-			if msg.Content != "" {
-				fmt.Fprintf(w, "Assistant: %s\n\n", msg.Content)
+		case ai.RoleAssistant:
+			if text := msg.Text(); text != "" {
+				fmt.Fprintf(w, "Assistant: %s\n\n", text)
 			}
-			if len(msg.ToolCalls) > 0 {
-				counts := make(map[string]int, len(msg.ToolCalls))
-				order := make([]string, 0, len(msg.ToolCalls))
-				for _, tc := range msg.ToolCalls {
-					if counts[tc.Name] == 0 {
-						order = append(order, tc.Name)
-					}
-					counts[tc.Name]++
-				}
-				parts := make([]string, 0, len(order))
-				for _, name := range order {
-					if counts[name] == 1 {
-						parts = append(parts, name)
-					} else {
-						parts = append(parts, fmt.Sprintf("%s × %d", name, counts[name]))
-					}
-				}
-				fmt.Fprintf(w, "[Tool Calls: %s]\n", strings.Join(parts, ", "))
-				io.WriteString(w, "\n")
+			// The arguments carry what the summary must name exactly: the
+			// files edited, the commands run.
+			for _, tc := range msg.ToolCalls() {
+				fmt.Fprintf(w, "[Tool Call: %s] %s\n\n", tc.Name, clip(tc.Input, compactToolCallMaxBytes))
 			}
 		}
 	}
 }
 
+// clip cuts s to at most n bytes without splitting a rune.
+func clip(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return strings.ToValidUTF8(s[:n], "") + "...[truncated]"
+}
+
+// clipHeadTail keeps the head and tail of oversized tool output (so command
+// context at the top and compiler/test errors at the bottom both survive) on
+// valid UTF-8 boundaries.
+func clipHeadTail(s string, maxBytes, headBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if headBytes <= 0 || headBytes >= maxBytes {
+		return clip(s, maxBytes)
+	}
+	tailBytes := maxBytes - headBytes
+	head := strings.ToValidUTF8(s[:headBytes], "")
+	tailStart := len(s) - tailBytes
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	tail := strings.ToValidUTF8(s[tailStart:], "")
+	omitted := max(0, tailStart-len(head))
+	return fmt.Sprintf("%s\n...[truncated %d bytes]...\n%s", head, omitted, tail)
+}
+
 // LastAssistantChatContent returns the most recent non-empty assistant content from chat messages.
 func LastAssistantChatContent(msgs []ChatMessage) string {
-	for i := len(msgs) - 1; i >= 0; i-- {
-		if msgs[i].Role == RoleAssistant && msgs[i].Content != "" {
-			return msgs[i].Content
+	for _, msg := range slices.Backward(msgs) {
+		if msg.Role == ChatAssistant && msg.Content != "" {
+			return msg.Content
 		}
 	}
 	return ""
 }
 
-// AutoCompactThresholdPercent is the share of the model's input limit at which
-// the conversation is auto-compacted. The status bar's critical tier derives
-// from this constant so the bar turns critical exactly when compaction is due —
-// two separate literals would let the display and the trigger drift apart.
-const AutoCompactThresholdPercent = 90
-
-// NeedsCompaction reports whether the prompt has reached
-// AutoCompactThresholdPercent of the model's input limit. promptTokens must be
-// the FULL prompt size — including any cache-read/cache-creation portion, i.e.
-// InferResponse.TotalInputTokens — not just the uncached delta.
-func NeedsCompaction(promptTokens, inputLimit int) bool {
-	if inputLimit == 0 || promptTokens == 0 {
-		return false
-	}
-	return float64(promptTokens)/float64(inputLimit)*100 >= AutoCompactThresholdPercent
+// NeedsCompaction reports whether a prompt has reached the budget — the window
+// less the reply's room. promptTokens must be the FULL prompt, cached prefix
+// included (ai.Usage.TotalInput), not just the uncached delta.
+func NeedsCompaction(promptTokens, budget int) bool {
+	return budget > 0 && promptTokens >= budget
 }
 
 // --- Content Parts ---
@@ -454,7 +668,7 @@ const (
 type ContentPart struct {
 	Type  ContentPartType
 	Text  string
-	Image *Image
+	Image *Attachment
 }
 
 // InlineImageTokenRe matches the "[Image #N]" placeholder tokens that stand in
@@ -465,7 +679,7 @@ var InlineImageTokenRe = regexp.MustCompile(`\[Image #(\d+)\]`)
 
 // InterleavedContentParts parses [Image #N] tokens from display content and returns
 // interleaved text and image parts.
-func InterleavedContentParts(msg Message) []ContentPart {
+func InterleavedContentParts(msg ChatMessage) []ContentPart {
 	if len(msg.Images) == 0 || msg.DisplayContent == "" || !InlineImageTokenRe.MatchString(msg.DisplayContent) {
 		return nil
 	}
@@ -491,6 +705,7 @@ func InterleavedContentParts(msg Message) []ContentPart {
 			if idx, ok := idToIdx[id]; ok && idx < len(msg.Images) {
 				img := msg.Images[idx]
 				parts = append(parts, ContentPart{Type: ContentPartImage, Image: &img})
+				delete(idToIdx, id)
 			}
 		}
 
@@ -516,8 +731,10 @@ func BuildImageIDMap(displayContent string, imageCount int) map[int]int {
 	for _, match := range matches {
 		id, err := strconv.Atoi(match[1])
 		if err == nil && idx < imageCount {
-			m[id] = idx
-			idx++
+			if _, exists := m[id]; !exists {
+				m[id] = idx
+				idx++
+			}
 		}
 	}
 	return m

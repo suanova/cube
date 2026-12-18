@@ -4,10 +4,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"strings"
 
-	"github.com/genai-io/san/internal/app/kit"
+	"github.com/genai-io/san/internal/infra/launcher"
 	"github.com/genai-io/san/internal/mcp"
 	"github.com/spf13/cobra"
 )
@@ -21,9 +20,9 @@ MCP servers provide additional tools, resources, and prompts that can be used
 by the LLM during conversations.
 
 Configuration files are stored at:
-  ~/.cube/mcp.json          User-level (global)
-  ./.cube/mcp.json          Project-level (team shared)
-  ./.cube/mcp.local.json    Local-level (personal, git-ignored)`,
+  ~/.cube/mcp.json           User-level (global)
+  ./.cube/mcp.json           Project-level (team shared)
+  ./.cube/mcp.local.json     Local-level (personal, git-ignored)`,
 }
 
 var (
@@ -57,18 +56,18 @@ var mcpAddCmd = &cobra.Command{
 	Long: `Add an MCP server configuration.
 
 For STDIO transport (default):
-  san mcp add <name> -- <command> [args...]
+  cube mcp add <name> -- <command> [args...]
 
 For HTTP transport:
-  san mcp add --transport http <name> <url>
+  cube mcp add --transport http <name> <url>
 
 For SSE transport:
-  san mcp add --transport sse <name> <url>
+  cube mcp add --transport sse <name> <url>
 
 Examples:
-  san mcp add filesystem -- npx -y @modelcontextprotocol/server-filesystem .
-  san mcp add github --transport http https://api.github.com/mcp
-  san mcp add sentry --transport sse https://mcp.sentry.dev/mcp`,
+  cube mcp add filesystem -- npx -y @modelcontextprotocol/server-filesystem .
+  cube mcp add github --transport http https://api.github.com/mcp
+  cube mcp add sentry --transport sse https://mcp.sentry.dev/mcp`,
 	Args: cobra.MinimumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
@@ -87,7 +86,7 @@ Examples:
 				}
 			}
 			if dashIdx == -1 || dashIdx >= len(os.Args)-1 {
-				return fmt.Errorf("STDIO transport requires: san mcp add <name> -- <command> [args...]")
+				return fmt.Errorf("STDIO transport requires: cube mcp add <name> -- <command> [args...]")
 			}
 
 			cmdArgs := os.Args[dashIdx+1:]
@@ -98,7 +97,7 @@ Examples:
 
 		case mcp.TransportHTTP, mcp.TransportSSE:
 			if len(args) < 2 {
-				return fmt.Errorf("%s transport requires a URL: san mcp add --transport %s <name> <url>", mcpTransport, mcpTransport)
+				return fmt.Errorf("%s transport requires a URL: cube mcp add --transport %s <name> <url>", mcpTransport, mcpTransport)
 			}
 			config.URL = args[1]
 			config.Headers = mcp.ParseKeyValues(mcpHeaders, ":")
@@ -129,7 +128,7 @@ var mcpAddJSONCmd = &cobra.Command{
 	Long: `Add an MCP server using a JSON configuration.
 
 Example:
-  san mcp add-json filesystem '{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","."]}'`,
+  cube mcp add-json filesystem '{"command":"npx","args":["-y","@modelcontextprotocol/server-filesystem","."]}'`,
 	Args: cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		name := args[0]
@@ -165,13 +164,12 @@ var mcpEditCmd = &cobra.Command{
 			return fmt.Errorf("failed to load MCP configs: %w", err)
 		}
 
-		info, err := mcp.PrepareServerEdit(mcp.DefaultRegistry(), name)
+		info, err := mcp.PrepareServerEdit(mcp.Default(), name)
 		if err != nil {
 			return err
 		}
 
-		editor := kit.GetEditor()
-		editorCmd := exec.Command(editor, info.TempFile)
+		editorCmd := launcher.EditorCommand(info.TempFile)
 		editorCmd.Stdin = os.Stdin
 		editorCmd.Stdout = os.Stdout
 		editorCmd.Stderr = os.Stderr
@@ -181,7 +179,7 @@ var mcpEditCmd = &cobra.Command{
 			return fmt.Errorf("editor failed: %w", err)
 		}
 
-		if err := mcp.ApplyServerEdit(mcp.DefaultRegistry(), info); err != nil {
+		if err := mcp.ApplyServerEdit(mcp.Default(), info); err != nil {
 			return err
 		}
 
@@ -204,8 +202,8 @@ var mcpListCmd = &cobra.Command{
 		if len(configs) == 0 {
 			fmt.Println("No MCP servers configured.")
 			fmt.Println("\nAdd a server with:")
-			fmt.Println("  san mcp add <name> -- <command> [args...]")
-			fmt.Println("  san mcp add --transport http <name> <url>")
+			fmt.Println("  cube mcp add <name> -- <command> [args...]")
+			fmt.Println("  cube mcp add --transport http <name> <url>")
 			return nil
 		}
 

@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  # The release bot triggers CI on release/vX.Y.Z branches this way:
+  # workflow_dispatch runs always execute, unlike pull_request runs on
+  # GITHUB_TOKEN-created PRs (which are gated behind manual approval).
+  workflow_dispatch:
+  schedule:
+    # Weekly, so an advisory published against a dependency already in go.mod
+    # surfaces without waiting for the next pull request.
+    - cron: '17 4 * * 1'
 
 permissions:
   contents: read
@@ -16,18 +24,45 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.25.8'
+          go-version-file: go.mod
           cache: true
-      - name: Install format tools
-        run: make install-format-tools
+      # golangci-lint pulls a large module tree that is not in go.sum, so
+      # setup-go's cache never covers it and every run re-downloads the lot —
+      # which is why a transient proxy.golang.org / sum.golang.org error turns
+      # the whole job red. Cache the installed binaries instead: the key tracks
+      # the Makefile, which pins the tool versions. On a miss the make targets
+      # install, with retries.
+      - name: Cache dev tools
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/bin
+          key: devtools-${{ runner.os }}-${{ hashFiles('Makefile') }}
+      - name: Install dev tools
+        run: make check-format-tools check-lint-tools
       - name: Format check
         run: make format-check
       - name: Build
         run: make build-all
+      - name: Test Cube CLI and developer tools
+        run: go test ./cmd/cube/... ./devtools/...
       - name: Unit + integration tests (merged coverage)
         run: make cover
-      - name: Vet
+      - name: Vet + lint + layer check
         run: make lint
+      - name: Inspector UI regression tests
+        run: make test-inspector-ui
+
+  vuln:
+    name: Known vulnerabilities
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: govulncheck
+        run: make vulncheck
 
   test-windows:
     runs-on: windows-latest
@@ -35,12 +70,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.25.8'
+          go-version-file: go.mod
           cache: true
       - name: Build
         run: go build ./cmd/cube/
-      - name: Test (cmd/cube only — integration tests are Unix-only)
-        run: go test -count=1 ./cmd/cube/...
+      - name: Test cmd/cube and the shell layer (process, hooks, shell tool) — integration tests are Unix-only
+        run: go test -count=1 ./cmd/cube/... ./internal/infra/process/... ./internal/infra/shell/... ./internal/infra/git/... ./internal/infra/launcher/... ./internal/hook/... ./internal/tool/fs/...
+      - name: ACP native pipe cancellation and framing (race, repeated)
+        run: go test -race -count=10 -timeout=3m -run '^TestACPStdio' ./cmd/cube/
+      - name: Test PowerShell permission classification
+        run: go test -count=1 -run 'PowerShell|BareShell' ./internal/setting/ ./internal/subagent/
+      - name: Test PowerShell under both pwsh and Windows PowerShell 5.1
+        run: go test -count=1 -v -run PowerShell ./internal/tool/fs/
+      - name: Windows defaults to PowerShell and offers Git Bash beside it, disabled
+        run: go test -count=1 -v -run 'TestSecondShellShipsDisabled|TestBuiltinToolsAllRegistered' ./internal/setting/ ./internal/tool/
+      - name: Legacy SAN_SHELL=bash makes Git Bash the default for Cube
+        env:
+          SAN_SHELL: bash
+        run: go test -count=1 -v -run 'TestShellToolFollowsSANShell|TestBuiltinToolsAllRegistered' ./internal/tool/
       - name: Smoke test — zip package
         run: |
           go build -o cube.exe ./cmd/cube/

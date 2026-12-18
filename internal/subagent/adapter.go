@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/genai-io/san/internal/tool"
+	"github.com/genai-io/san/internal/tool/toolresult"
 )
 
 // ExecutorAdapter adapts the Executor to implement tool.AgentExecutor
@@ -25,11 +26,13 @@ var _ tool.AgentExecutor = (*ExecutorAdapter)(nil)
 // fields the tool layer does not need).
 func (a *ExecutorAdapter) Run(ctx context.Context, req tool.AgentExecRequest) (*tool.AgentExecResult, error) {
 	result, err := a.Executor.Run(ctx, req)
-	if err != nil {
+	if result == nil {
 		return nil, err
 	}
 
 	return &tool.AgentExecResult{
+		SourceMessageSeq:  result.SourceMessageSeq,
+		Identity:          result.Identity,
 		AgentID:           result.AgentID,
 		AgentName:         result.AgentName,
 		OutputFile:        result.TranscriptPath,
@@ -38,12 +41,12 @@ func (a *ExecutorAdapter) Run(ctx context.Context, req tool.AgentExecRequest) (*
 		Content:           result.Content,
 		StepCount:         result.StepCount,
 		ToolUses:          result.ToolUses,
-		TotalInputTokens:  result.TokenUsage.InputTokens,
-		TotalOutputTokens: result.TokenUsage.OutputTokens,
+		TotalInputTokens:  result.TokenUsage.Input,
+		TotalOutputTokens: result.TokenUsage.Output,
 		Duration:          result.Duration,
 		Activity:          result.Activity,
 		Error:             result.Error,
-	}, nil
+	}, err
 }
 
 // RunBackground executes an agent in background
@@ -55,10 +58,16 @@ func (a *ExecutorAdapter) RunBackground(req tool.AgentExecRequest) (tool.AgentTa
 		return tool.AgentTaskInfo{}, err
 	}
 
+	info := agentTask.GetStatus()
+	identity := toolresult.AgentIdentity{ID: info.ID, Name: info.AgentName, CallID: req.ParentToolCallID, SessionID: info.AgentSessionID}
+	if state, ok := agentTask.LaunchState().(*continuationState); ok {
+		identity.CallID = state.req.ParentToolCallID
+	}
 	return tool.AgentTaskInfo{
-		TaskID:     agentTask.GetID(),
-		AgentName:  agentTask.AgentName,
-		OutputFile: agentTask.GetOutputFile(),
+		Identity:   identity,
+		TaskID:     info.ID,
+		AgentName:  info.AgentName,
+		OutputFile: info.OutputFile,
 	}, nil
 }
 
@@ -70,19 +79,15 @@ func (a *ExecutorAdapter) ResolveAgentSelection(name string) (tool.AgentConfigIn
 		return tool.AgentConfigInfo{}, nil, false
 	}
 	info := ToAgentConfigInfo(config)
+	info.Model = a.Executor.configuredModel(config, name)
 	if strings.TrimSpace(name) == "" || config.displayOnly {
 		info.PermissionMode = string(a.Executor.currentParentPermissionMode())
 	}
 	return info, config, true
 }
 
-// GetParentModelID returns the parent conversation's model ID
-func (a *ExecutorAdapter) GetParentModelID() string {
-	return a.Executor.GetParentModelID()
-}
-
-// GetAgentConfig returns configuration for an optional agent name.
-func (a *ExecutorAdapter) GetAgentConfig(name string) (tool.AgentConfigInfo, bool) {
+// AgentConfig returns configuration for an optional agent name.
+func (a *ExecutorAdapter) AgentConfig(name string) (tool.AgentConfigInfo, bool) {
 	info, _, ok := a.ResolveAgentSelection(name)
 	return info, ok
 }

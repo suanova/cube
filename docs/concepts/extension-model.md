@@ -8,16 +8,16 @@ runtime registry.
 
 | Primitive | What it is | Package | Where it lives |
 |---|---|---|---|
-| **Skill** | A markdown file the model can be made aware of, or invoke via slash command. | [`skill`](../packages/2-feature/skill.md) | `~/.cube/skills/<name>/SKILL.md` and project equivalents |
-| **Subagent** | A markdown-defined agent with its own system prompt and tool subset; spawned via the `Agent` tool. | [`subagent`](../packages/2-feature/subagent.md) | `~/.cube/agents/<name>.md` and project equivalents |
-| **Slash Command** | A markdown file that injects a parameterized prompt; invoked from the input box. | [`command`](../packages/2-feature/command.md) | `~/.cube/commands/<name>.md` and project equivalents |
-| **Hook** | A shell command, HTTP endpoint, LLM call, or in-process callback fired at a named event. | [`hook`](../packages/2-feature/hook.md) | `settings.json` (`hooks` field) |
+| **Skill** | A markdown file the model can be made aware of, or invoke via slash command. | [`skill`](../packages/skill.md) | `~/.cube/skills/<name>/SKILL.md` and project equivalents |
+| **Subagent** | A markdown-defined agent with its own system prompt and tool subset; spawned via the `Agent` tool. | [`subagent`](../packages/subagent.md) | `~/.cube/agents/<name>.md` and project equivalents |
+| **Slash Command** | A markdown file that injects a parameterized prompt; invoked from the input box. | [`command`](../packages/command.md) | `~/.cube/commands/<name>.md` and project equivalents |
+| **Hook** | A shell command, HTTP endpoint, LLM call, or in-process callback fired at a named event. | [`hook`](../packages/hook.md) | `settings.json` (`hooks` field) |
 
 Plus the inbound side:
 
 | Primitive | What it is | Package |
 |---|---|---|
-| **Tool** | A capability the agent calls. Built-in or contributed by MCP. | [`tool`](../packages/2-feature/tool.md), [`mcp`](../packages/2-feature/mcp.md) |
+| **Tool** | A capability the agent calls. Built-in or contributed by MCP. | [`tool`](../packages/tool.md), [`mcp`](../packages/mcp.md) |
 
 ## Plugin is a Source, Not a Primitive
 
@@ -45,14 +45,16 @@ So the right mental model:
        └────────────────────────────────────────┘
 ```
 
-[`plugin`](../packages/2-feature/plugin.md) discovers plugins and **pushes** the
+[`plugin`](../packages/plugin.md) discovers plugins and **pushes** the
 per-primitive contributions to each consuming package at startup via
 callbacks (see `Options.PluginSkillPaths`, `Options.PluginAgentPaths`,
-etc.). The consumer doesn't import `plugin`.
+etc.). The consumer doesn't import `plugin`. TUI and ACP use the same path and
+MCP translations but read different registries. Only project and local plugin
+scopes count as project skill and command paths.
 
 ## Discovery Order
 
-Each primitive resolves the same precedence chain:
+The general precedence chain is:
 
 ```
 project (.cube/<surface>/)
@@ -66,7 +68,10 @@ user plugins (~/.cube/plugins/*/...)
 Claude-compat (~/.claude/<surface>/, .claude/<surface>/)
 ```
 
-Higher-priority entries shadow lower ones by **name** (or by `name:path`
+Skills also discover shared project skills in `.agents/skills/`, below project
+plugins and above `.claude/skills/`. See the [full skill search order](../packages/skill.md#purpose).
+
+Higher-priority entries shadow lower ones by **name** (or by `namespace:name`
 for skills with namespaces). The `IsEnabled` / state flags are persisted
 per scope so the user can disable a plugin-contributed skill without
 removing the plugin.
@@ -88,14 +93,43 @@ The body of the file becomes the prompt / instruction content.
 ```
 
 Exact frontmatter fields vary by primitive — see the per-package docs:
-[`skill`](../packages/2-feature/skill.md), [`subagent`](../packages/2-feature/subagent.md),
-[`command`](../packages/2-feature/command.md).
+[`skill`](../packages/skill.md), [`subagent`](../packages/subagent.md),
+[`command`](../packages/command.md).
+
+## Reload Contract
+
+TUI reload is explicit; there is no general file watcher.
+
+| Trigger | Effect |
+|---|---|
+| `/reload-plugins` | Rescan plugins and reload their consumers. |
+| Plugin picker install / uninstall | Reload on success. Enable/disable and slash-command installs need `/reload-plugins`. |
+| Cwd change | Reload extensions and trusted project configuration. |
+| Settings / tool panels | Update settings without rescanning extensions. |
+| Persona edits reported by tools | Rescan personas and reapply their skills and agent restrictions. |
+| MCP tools-changed | Refresh tools and reconcile on the UI loop. |
+
+Reload replaces settings, skills, commands, personas and MCP; plugin and subagent
+registries update in place. Replaced pickers close; in-place pickers refresh on
+reopening. Input, queues, session ownership and unchanged plugin operations survive.
+
+The current turn continues. Captured dependencies rebuild before the next turn,
+including queued input, after the terminal receipt is acknowledged.
+
+MCP tools reconcile immediately. Unchanged connections are reused; notifications
+are rebound and the old manager retires. Removed, changed or late connections close.
+New/changed servers need an explicit connection or application restart;
+stale connection results are ignored.
+
+Reload is best effort, with no cross-registry rollback. MCP initialization or
+tools-refresh failure keeps the previous manager or tool list respectively.
+ACP loads session-local registries at new/load; TUI reload commands do not apply.
 
 ## See Also
 
-- [`concepts/harness-channels.md`](harness-channels.md) — how skill /
+- [Model request layout](context-management.md#request-layout) — how skill /
   reminder content reaches the model.
 - [`concepts/permission-model.md`](permission-model.md) — how a
   subagent's `allowed-tools` interacts with the permission gate.
-- [`packages/plugin.md`](../packages/2-feature/plugin.md) — install / marketplace /
+- [`packages/plugin.md`](../packages/plugin.md) — install / marketplace /
   enable mechanics.

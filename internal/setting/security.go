@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // destructiveCommands are patterns that should always require user confirmation,
@@ -22,7 +24,7 @@ var destructiveCommands = []string{
 	"dd:if=",        // direct disk access
 	"mkfs",          // filesystem creation
 	"fdisk",         // disk partitioning
-	// Privilege escalation & persistence — confirm even in auto-review, since a
+	// Privilege escalation & persistence — confirm even in autopilot, since a
 	// wrong auto-approval here installs a backdoor or survives the session.
 	"sudo:",      // run as another user
 	"visudo",     // edit sudoers
@@ -68,39 +70,95 @@ func isRootOrHomeRemoval(cmd string) bool {
 		return crudeRootOrHomeRemovalScan(cmd)
 	}
 	for _, c := range extractCommandsAST(file) {
-		name, args := c.Name, c.Args
-		// Unwrap sudo, and after it any neutral wrapper it exposed, so
-		// "sudo rm -rf /" and "sudo timeout 5 rm -rf /" trip too. Arg skipping
-		// reuses looksLikeCommand — the same heuristic extractFromCall applies
-		// when it strips wrappers — so the two paths cannot drift.
-		for (name == "sudo" || safeWrapperCommands[name]) && len(args) > 0 {
-			for len(args) > 0 && !looksLikeCommand(args[0]) {
-				args = args[1:]
-			}
-			if len(args) == 0 {
-				break
-			}
-			name, args = filepath.Base(args[0]), args[1:]
-		}
-		if name != "rm" {
-			continue
-		}
-		recursive := false
-		var targets []string
-		for _, a := range args {
-			if strings.HasPrefix(a, "-") {
-				if a == "--recursive" || (!strings.HasPrefix(a, "--") && strings.ContainsAny(a, "rR")) {
-					recursive = true
-				}
-				continue
-			}
-			targets = append(targets, a)
-		}
-		if recursive && slices.ContainsFunc(targets, isRootOrHomePath) {
+		if slices.ContainsFunc(recursiveRemovalTargets(c), isRootOrHomePath) {
 			return true
 		}
 	}
-	return false
+	return removesWorkingDirectory(file)
+}
+
+// removesWorkingDirectory tracks literal directory changes in their shell scope.
+// A child inherits the current directory, but only changes its own copy.
+func removesWorkingDirectory(file *syntax.File) bool {
+	type frame struct {
+		node         syntax.Node
+		restoreDir   bool
+		atRootOrHome bool
+	}
+	var stack []frame
+	atRootOrHome, found := false, false
+	syntax.Walk(file, func(node syntax.Node) bool {
+		if node == nil {
+			current := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if call, ok := current.node.(*syntax.CallExpr); ok && !found {
+				c := extractFromCall(call, false, false)
+				switch c.Argv0 {
+				case "cd", "pushd":
+					atRootOrHome = c.Argv0 == "cd" && len(c.Args) == 0 ||
+						len(c.Args) == 1 && isRootOrHomePath(c.Args[0])
+				case "popd":
+					atRootOrHome = false
+				default:
+					found = atRootOrHome && slices.ContainsFunc(recursiveRemovalTargets(c), isWorkingDirContents)
+				}
+			}
+			if current.restoreDir {
+				atRootOrHome = current.atRootOrHome
+			}
+			return true
+		}
+		if found {
+			return false
+		}
+
+		isolated := false
+		switch n := node.(type) {
+		case *syntax.Subshell, *syntax.CmdSubst, *syntax.ProcSubst, *syntax.CoprocClause, *syntax.FuncDecl:
+			isolated = true
+		case *syntax.Stmt:
+			isolated = n.Background
+			if len(stack) > 0 {
+				if parent, ok := stack[len(stack)-1].node.(*syntax.BinaryCmd); ok {
+					isolated = isolated || parent.Op == syntax.Pipe || parent.Op == syntax.PipeAll
+				}
+			}
+		}
+		stack = append(stack, frame{node: node, restoreDir: isolated, atRootOrHome: atRootOrHome})
+		return true
+	})
+	return found
+}
+
+func recursiveRemovalTargets(c parsedCommand) []string {
+	name, args := c.Name, c.Args
+	// Unwrap sudo and any neutral wrapper it exposes.
+	for (name == "sudo" || safeWrapperCommands[name]) && len(args) > 0 {
+		for len(args) > 0 && !looksLikeCommand(args[0]) {
+			args = args[1:]
+		}
+		if len(args) == 0 {
+			break
+		}
+		name, args = filepath.Base(args[0]), args[1:]
+	}
+	if name != "rm" {
+		return nil
+	}
+	recursive := false
+	var targets []string
+	for _, arg := range args {
+		if strings.HasPrefix(arg, "-") {
+			recursive = recursive || arg == "--recursive" ||
+				!strings.HasPrefix(arg, "--") && strings.ContainsAny(arg, "rR")
+			continue
+		}
+		targets = append(targets, arg)
+	}
+	if !recursive {
+		return nil
+	}
+	return targets
 }
 
 // crudeRootOrHomeRemovalScan is the parse-failure fallback for
@@ -108,7 +166,7 @@ func isRootOrHomeRemoval(cmd string) bool {
 // letting an unparseable root/home removal through.
 func crudeRootOrHomeRemovalScan(cmd string) bool {
 	hasRM, recursive, rootHome := false, false, false
-	for _, f := range strings.Fields(cmd) {
+	for f := range strings.FieldsSeq(cmd) {
 		switch {
 		case f == "rm" || strings.HasSuffix(f, "/rm"):
 			hasRM = true
@@ -138,6 +196,16 @@ func isRootOrHomePath(target string) bool {
 		if t == strings.TrimSuffix(home, "/") {
 			return true
 		}
+	}
+	return false
+}
+
+// isWorkingDirContents reports whether an rm target names the current
+// directory itself or all of its entries.
+func isWorkingDirContents(target string) bool {
+	switch strings.TrimSuffix(target, "/") {
+	case ".", "*", "./*", ".*", "./.*":
+		return true
 	}
 	return false
 }
@@ -229,7 +297,7 @@ func IsReadOnlyBashCommand(cmd string) bool {
 		strings.Contains(cmd, "<(") || strings.Contains(cmd, ">(") {
 		return false
 	}
-	if isDestructiveCommand(cmd) || checkBashSecurity(cmd) != "" {
+	if isDestructiveCommand(cmd) || nativeZshReviewReason(cmd) != "" || checkBashSecurity(cmd) != "" {
 		return false
 	}
 	file := parseBashAST(cmd)
@@ -258,6 +326,10 @@ func isReadOnlyParsedCommand(c parsedCommand) bool {
 		if path != "/dev/null" {
 			return false
 		}
+	}
+	// A path names some other program than the one on the list.
+	if c.Argv0 != c.Name {
+		return false
 	}
 	if c.Name == "git" {
 		return isReadOnlyGitCommand(c)
@@ -302,7 +374,8 @@ var CommonAllowPatterns = []string{
 var sensitiveDirectories = []string{
 	".git",    // Git hooks can execute arbitrary code
 	".claude", // Claude Code configuration
-	".san",    // San configuration
+	".cube",   // Cube configuration
+	".san",    // Legacy Cube configuration
 	".vscode", // VS Code extensions, launch configs
 	".idea",   // JetBrains IDE configs
 	".ssh",    // SSH keys and config
@@ -334,19 +407,13 @@ var sensitiveFiles = map[string]string{
 // requires user confirmation (unrecoverable tier; bypass mode skips it).
 // Returns a human-readable reason if sensitive, or empty string if safe.
 func isSensitivePath(filePath string) string {
-	// Resolve symlinks to prevent bypass via symlink chains
-	resolved, err := filepath.EvalSymlinks(filepath.Dir(filePath))
-	if err == nil {
-		filePath = filepath.Join(resolved, filepath.Base(filePath))
+	if reason := sensitivePathReason(cleanPath(filePath)); reason != "" {
+		return reason
 	}
+	return sensitivePathReason(resolvePath(filePath))
+}
 
-	// Normalize to absolute path
-	if !filepath.IsAbs(filePath) {
-		if abs, err := filepath.Abs(filePath); err == nil {
-			filePath = abs
-		}
-	}
-
+func sensitivePathReason(filePath string) string {
 	// Check each path component for sensitive directories
 	parts := strings.Split(filePath, string(os.PathSeparator))
 	for _, part := range parts {
@@ -414,9 +481,6 @@ var bashSecurityPatterns = []struct {
 	{hasSuspiciousRedirection, "suspicious redirection"},
 }
 
-// checkBashSecurity performs security analysis on a bash command beyond simple
-// destructive pattern matching. Returns a reason string if the command is
-// suspicious, or empty string if it appears safe.
 func checkBashSecurity(cmd string) string {
 	// AST-based checks first (more accurate, structural analysis)
 	if file := parseBashAST(cmd); file != nil {
@@ -498,7 +562,7 @@ func hasZshDangerousCommand(cmd string) bool {
 	segments := extractBashCommands(cmd)
 	var expanded []string
 	for _, seg := range segments {
-		for _, pipePart := range strings.Split(seg, "|") {
+		for pipePart := range strings.SplitSeq(seg, "|") {
 			if s := strings.TrimSpace(pipePart); s != "" {
 				expanded = append(expanded, s)
 			}
@@ -539,44 +603,4 @@ func hasSuspiciousRedirection(cmd string) bool {
 		}
 	}
 	return false
-}
-
-// ---------------------------------------------------------------------------
-// Denial tracking — prevents infinite denial loops and surfaces potential
-// classifier or rule misconfiguration.
-// ---------------------------------------------------------------------------
-
-// denialLimits configures when the system falls back to prompting the user
-// instead of auto-denying.
-var denialLimits = struct {
-	MaxConsecutive int // Fall back to prompting after N consecutive denials
-	MaxTotal       int // Fall back to prompting after N total denials in session
-}{
-	MaxConsecutive: 3,
-	MaxTotal:       20,
-}
-
-// DenialTracking tracks permission denials during a session.
-type DenialTracking struct {
-	ConsecutiveDenials int
-	TotalDenials       int
-}
-
-// RecordDenial records a denial and returns true if the system should fall
-// back to prompting the user.
-func (d *DenialTracking) RecordDenial() bool {
-	d.ConsecutiveDenials++
-	d.TotalDenials++
-	return d.ShouldFallbackToPrompting()
-}
-
-// RecordSuccess resets the consecutive denial counter.
-func (d *DenialTracking) RecordSuccess() {
-	d.ConsecutiveDenials = 0
-}
-
-// ShouldFallbackToPrompting returns true if denial limits are exceeded.
-func (d *DenialTracking) ShouldFallbackToPrompting() bool {
-	return d.ConsecutiveDenials >= denialLimits.MaxConsecutive ||
-		d.TotalDenials >= denialLimits.MaxTotal
 }

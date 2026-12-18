@@ -5,26 +5,30 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/genai-io/san/internal/image"
 	"github.com/genai-io/san/internal/tool"
 	"github.com/genai-io/san/internal/tool/toolresult"
+	"github.com/genai-io/sdk-go/pkg/ai"
 )
 
 const (
-	maxReadLines  = 2000
-	maxLineLength = 2000
+	maxReadLines = 2000
+	maxLineLen   = 2000
 
-	// maxReadBytes caps the total content one Read emits into the context.
-	// The line and line-length caps alone still admit ~4MB (2000 lines ×
-	// 2000 chars); a busy minified file would blow the context in one call.
-	maxReadBytes = 256 * 1024
+	// maxReadBytes caps the total content one Read emits into the context
+	// (2000 lines or 50KB, whichever is hit first). Staying well below the
+	// 100KB post-tool overflow threshold ensures Read paginates cleanly via
+	// offset/limit instead of spilling a duplicate copy of an on-disk file.
+	maxReadBytes = 50 * 1024
 
-	// lineTruncationMarker ends every line that was cut at maxLineLength. It
+	// lineTruncationMarker ends every line that was cut at maxLineLen. It
 	// is documented in the Read schema so the model knows the marker is not
 	// part of the file — a truncated line cannot be edited by copying the
 	// shortened text.
@@ -66,6 +70,14 @@ func (t *ReadTool) Execute(ctx context.Context, params map[string]any, cwd strin
 	if info.IsDir() {
 		return toolresult.NewErrorResult(t.Name(), "path is a directory: "+filePath)
 	}
+	// Opening a FIFO or device can block forever.
+	if !info.Mode().IsRegular() {
+		return toolresult.NewErrorResult(t.Name(), "not a regular file: "+filePath)
+	}
+
+	if isImagePath(filePath) {
+		return t.readImage(ctx, filePath, info, start)
+	}
 
 	// Open file
 	file, err := os.Open(filePath)
@@ -79,16 +91,10 @@ func (t *ReadTool) Execute(ctx context.Context, params map[string]any, cwd strin
 	n, _ := file.Read(header)
 	if n > 0 {
 		if bytes.IndexByte(header[:n], 0) >= 0 {
-			recordFileRead(filePath, info)
-			binaryNote := "Binary file detected: " + filePath
-			if isImagePath(filePath) {
-				// Tool results are text-only for now, so be honest about the
-				// gap instead of a bare "binary" that reads like failure.
-				binaryNote = fmt.Sprintf("image file: %s (%s). Read cannot display images yet — ask the user to attach the image to a message instead", filePath, toolresult.FormatSize(info.Size()))
-			}
+			recordFileRead(filePath, info, ctx)
 			return toolresult.ToolResult{
 				Success: true,
-				Output:  binaryNote,
+				Output:  "Binary file detected: " + filePath,
 				Metadata: toolresult.ResultMetadata{
 					Title:    t.Name(),
 					Icon:     t.Icon(),
@@ -103,16 +109,23 @@ func (t *ReadTool) Execute(ctx context.Context, params map[string]any, cwd strin
 		return toolresult.NewErrorResult(t.Name(), "failed to seek file: "+err.Error())
 	}
 
-	// Read lines — use a larger buffer to handle files with very long lines.
+	// Read lines without a length limit: a line longer than any buffer (a
+	// minified bundle) is cut to maxLineLen, never an error for the whole file.
 	var lines []toolresult.ContentLine
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, bufio.MaxScanTokenSize), 1024*1024)
+	reader := bufio.NewReader(file)
 	lineNo := 0
 	readCount := 0
 	emittedBytes := 0
 	truncated := false
 
-	for scanner.Scan() {
+	for {
+		text, cut, err := readCappedLine(reader, maxLineLen*utf8.UTFMax)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return toolresult.NewErrorResult(t.Name(), "error reading file: "+err.Error())
+		}
 		lineNo++
 
 		// Skip lines before offset
@@ -126,12 +139,10 @@ func (t *ReadTool) Execute(ctx context.Context, params map[string]any, cwd strin
 			break
 		}
 
-		text := scanner.Text()
-
 		// Truncate long lines (rune-aware to avoid splitting multi-byte characters)
-		if utf8.RuneCountInString(text) > maxLineLength {
+		if cut || utf8.RuneCountInString(text) > maxLineLen {
 			runes := []rune(text)
-			text = string(runes[:maxLineLength]) + lineTruncationMarker
+			text = string(runes[:min(len(runes), maxLineLen)]) + lineTruncationMarker
 		}
 
 		lines = append(lines, toolresult.ContentLine{
@@ -143,11 +154,7 @@ func (t *ReadTool) Execute(ctx context.Context, params map[string]any, cwd strin
 		emittedBytes += len(text) + 8 // content plus the line-number prefix
 	}
 
-	if err := scanner.Err(); err != nil {
-		return toolresult.NewErrorResult(t.Name(), "error reading file: "+err.Error())
-	}
-
-	recordFileRead(filePath, info)
+	recordFileRead(filePath, info, ctx)
 
 	duration := time.Since(start)
 
@@ -157,7 +164,11 @@ func (t *ReadTool) Execute(ctx context.Context, params map[string]any, cwd strin
 	resultNote := ""
 	switch {
 	case len(lines) == 0 && lineNo > 0:
-		resultNote = fmt.Sprintf("no lines at offset %d: %s has %d lines", offset, filePath, lineNo)
+		unit := "lines"
+		if lineNo == 1 {
+			unit = "line"
+		}
+		resultNote = fmt.Sprintf("no lines at offset %d: %s has %d %s", offset, filePath, lineNo, unit)
 	case len(lines) == 0:
 		resultNote = "file exists but is empty: " + filePath
 	case truncated:
@@ -205,6 +216,58 @@ func (t *ReadTool) Execute(ctx context.Context, params map[string]any, cwd strin
 	}
 
 	return result
+}
+
+// readCappedLine reads one line without its line ending, keeping at most
+// capBytes of it and discarding the rest. cut reports a discarded tail. It
+// returns io.EOF only when no line is left.
+func readCappedLine(r *bufio.Reader, capBytes int) (line string, cut bool, err error) {
+	var buf []byte
+	total := 0
+	for {
+		chunk, isPrefix, err := r.ReadLine()
+		if err == io.EOF && total > 0 {
+			return string(buf), total > capBytes, nil
+		}
+		if err != nil {
+			return "", false, err
+		}
+		total += len(chunk)
+		if room := capBytes - len(buf); room > 0 {
+			buf = append(buf, chunk[:min(len(chunk), room)]...)
+		}
+		if !isPrefix {
+			return string(buf), total > capBytes, nil
+		}
+	}
+}
+
+func (t *ReadTool) readImage(ctx context.Context, filePath string, info os.FileInfo, start time.Time) toolresult.ToolResult {
+	att, err := image.Load(filePath)
+	if err != nil {
+		return toolresult.NewErrorResult(t.Name(), fmt.Sprintf("failed to read image %s: %v", filePath, err))
+	}
+	recordFileRead(filePath, info, ctx)
+	return toolresult.ToolResult{
+		Success: true,
+		Output:  fmt.Sprintf("image file: %s (%s, %s)", filePath, toolresult.FormatSize(info.Size()), att.Image.MediaType),
+		Images:  []ai.Image{att.Image},
+		HookResponse: map[string]any{
+			"type": "image",
+			"file": map[string]any{
+				"filePath":  filePath,
+				"mediaType": att.Image.MediaType,
+				"size":      info.Size(),
+			},
+		},
+		Metadata: toolresult.ResultMetadata{
+			Title:    t.Name(),
+			Icon:     t.Icon(),
+			Subtitle: filePath + " (image)",
+			Size:     info.Size(),
+			Duration: time.Since(start),
+		},
+	}
 }
 
 // isImagePath reports whether the file is an image by extension, matching

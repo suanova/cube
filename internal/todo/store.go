@@ -3,17 +3,21 @@ package todo
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
-	"github.com/genai-io/san/internal/atomicfile"
-	"github.com/genai-io/san/internal/log"
+	"github.com/genai-io/san/internal/infra/atomicfile"
+	"github.com/genai-io/san/internal/infra/log"
+	"github.com/genai-io/san/internal/task"
 )
 
 // Item represents a tracked item
@@ -42,20 +46,40 @@ const (
 
 // Store is a thread-safe item store with optional disk persistence.
 // When a storageDir is set, each item is persisted as {id}.json.
+//
+// Deliberately absent: a "has in-progress work" query. Status records what the
+// model intended and outlives whatever was executing it; resolve liveness
+// against the executor (the stream, or task.RunSet.ListRunning).
 type Store struct {
-	mu         sync.RWMutex
-	items      map[string]*Item
-	nextID     int
-	storageDir string    // empty = in-memory only
-	lastDirMod time.Time // last known dir mtime, for change detection in ReloadFromDisk
+	mu           sync.RWMutex
+	items        map[string]*Item
+	persisted    map[string]bool // IDs whose current value was read or written successfully
+	nextID       int
+	storageDir   string    // empty = in-memory only
+	lastReloadAt time.Time // wall-clock cutoff for item file mtimes on the next reload
+	tasks        *task.RunSet
 }
 
-// NewStore creates a new in-memory Store
+// NewStore creates a new in-memory Store with no background workers.
 func NewStore() *Store {
+	return NewStoreWithTasks(nil)
+}
+
+// NewStoreWithTasks creates a Store whose worker items are checked against tasks.
+func NewStoreWithTasks(tasks *task.RunSet) *Store {
 	return &Store{
 		items:  make(map[string]*Item),
 		nextID: 1,
+		tasks:  tasks,
 	}
+}
+
+// workerRunning reports whether the background task behind item is executing
+// in this store's task pool. An item naming no task, or one the pool has
+// forgotten, cannot be running.
+func (s *Store) workerRunning(item *Item) bool {
+	id := BackgroundTaskID(item)
+	return id != "" && s.tasks != nil && s.tasks.IsRunning(id)
 }
 
 // SetStorageDir sets the directory for disk persistence and loads existing items.
@@ -64,11 +88,13 @@ func (s *Store) SetStorageDir(dir string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.storageDir = dir
 	if dir == "" {
+		s.storageDir = ""
 		return nil
 	}
 
+	// Prepare the directory before adopting it, so a failure leaves the
+	// store on its previous directory with its items intact.
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("failed to create item storage dir: %w", err)
 	}
@@ -76,12 +102,17 @@ func (s *Store) SetStorageDir(dir string) error {
 	// Create lock file
 	lockPath := filepath.Join(dir, ".lock")
 	if _, err := os.Stat(lockPath); os.IsNotExist(err) {
-		os.WriteFile(lockPath, nil, 0o644)
+		if err := os.WriteFile(lockPath, nil, 0o644); err != nil {
+			return fmt.Errorf("failed to create item storage lock file: %w", err)
+		}
 	}
 
 	// Load existing items from disk, then reconcile: this is the moment a
 	// fresh process adopts state written by a process that no longer exists.
+	previousDir := s.storageDir
+	s.storageDir = dir
 	if err := s.loadFromDisk(); err != nil {
+		s.storageDir = previousDir
 		return err
 	}
 	s.demoteOrphanedItems()
@@ -103,7 +134,7 @@ func (s *Store) SetStorageDir(dir string) error {
 // cross-process writes, where in_progress is expected and genuine.
 func (s *Store) demoteOrphanedItems() {
 	for _, item := range s.items {
-		if item.Status != StatusInProgress || WorkerRunning(item) {
+		if item.Status != StatusInProgress || s.workerRunning(item) {
 			continue
 		}
 		if BackgroundTaskID(item) != "" {
@@ -129,6 +160,7 @@ func (s *Store) loadFromDisk() error {
 	}
 
 	s.items = make(map[string]*Item)
+	s.persisted = make(map[string]bool)
 	s.nextID = 1
 
 	for _, item := range items {
@@ -149,6 +181,9 @@ func (s *Store) loadFromDisk() error {
 
 		normalizeItemSlices(&item)
 		s.items[item.ID] = &item
+		if name == item.ID+".json" && item.Status != StatusDeleted {
+			s.persisted[item.ID] = true
+		}
 		var idNum int
 		if _, err := fmt.Sscanf(item.ID, "%d", &idNum); err == nil && idNum >= s.nextID {
 			s.nextID = idNum + 1
@@ -164,11 +199,14 @@ func (s *Store) persistItem(item *Item) {
 		return
 	}
 	path := filepath.Join(s.storageDir, item.ID+".json")
-	// Report through the logger, not os.Stderr: bubbletea owns the terminal
+	// Report through the logger, not os.Stderr: the TUI owns the terminal
 	// while this runs, and a stray write corrupts the rendered frame.
 	if err := atomicfile.WriteJSON(path, item, 0o644); err != nil {
 		log.Logger().Error("tracker: persist item",
 			zap.String("item", item.ID), zap.Error(err))
+		delete(s.persisted, item.ID)
+	} else if item.Status != StatusDeleted {
+		s.persisted[item.ID] = true
 	}
 }
 
@@ -260,25 +298,6 @@ func (s *Store) List() []*Item {
 	return items
 }
 
-// IsBlocked returns true if the item has any uncompleted blockers
-func (s *Store) IsBlocked(id string) bool {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	item, ok := s.items[id]
-	if !ok || item.Status == StatusDeleted {
-		return false
-	}
-
-	for _, blockerID := range item.BlockedBy {
-		blocker, ok := s.items[blockerID]
-		if ok && blocker.Status != StatusCompleted && blocker.Status != StatusDeleted {
-			return true
-		}
-	}
-	return false
-}
-
 // OpenBlockers returns IDs of uncompleted items that block the given item
 func (s *Store) OpenBlockers(id string) []string {
 	s.mu.RLock()
@@ -312,6 +331,7 @@ func (s *Store) Delete(id string) error {
 	item.Status = StatusDeleted
 	item.UpdatedAt = time.Now()
 	s.removeItemFile(id)
+	delete(s.persisted, id)
 	return nil
 }
 
@@ -355,6 +375,7 @@ func (s *Store) Reset() {
 	}
 
 	s.items = make(map[string]*Item)
+	clear(s.persisted)
 	s.nextID = 1
 }
 
@@ -365,7 +386,11 @@ func (s *Store) Export() []Item {
 
 	items := make([]Item, 0, len(s.items))
 	for _, t := range s.items {
-		items = append(items, *t)
+		item := *t
+		item.Metadata = maps.Clone(t.Metadata)
+		item.Blocks = slices.Clone(t.Blocks)
+		item.BlockedBy = slices.Clone(t.BlockedBy)
+		items = append(items, item)
 	}
 	sort.Slice(items, func(i, j int) bool {
 		return compareNumericIDs(items[i].ID, items[j].ID)
@@ -379,6 +404,7 @@ func (s *Store) Import(items []Item) {
 	defer s.mu.Unlock()
 
 	s.items = make(map[string]*Item, len(items))
+	clear(s.persisted)
 	s.nextID = 1
 	for i := range items {
 		t := items[i]
@@ -393,16 +419,15 @@ func (s *Store) Import(items []Item) {
 	s.demoteOrphanedItems()
 }
 
-// GetStorageDir returns the current storage directory.
-func (s *Store) GetStorageDir() string {
+// StorageDir returns the current storage directory.
+func (s *Store) StorageDir() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.storageDir
 }
 
-// ReloadFromDisk re-reads all item files from the storage directory.
-// This picks up changes made by other processes (e.g., background agents).
-// No-op if no storage directory is configured or if directory hasn't been modified.
+// ReloadFromDisk checks for item files written or removed by other processes.
+// A newer file triggers a full reload; removals alone drop confirmed disk items.
 func (s *Store) ReloadFromDisk() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -421,25 +446,42 @@ func (s *Store) ReloadFromDisk() {
 	}
 
 	changed := false
+	present := 0
 	for _, item := range items {
 		if item.IsDir() || filepath.Ext(item.Name()) != ".json" {
 			continue
+		}
+		if s.persisted[strings.TrimSuffix(item.Name(), ".json")] {
+			present++
 		}
 		info, err := item.Info()
 		if err != nil {
 			continue
 		}
-		if info.ModTime().After(s.lastDirMod) {
+		if info.ModTime().After(s.lastReloadAt) {
 			changed = true
 			break
 		}
 	}
 
-	if !changed && !s.lastDirMod.IsZero() {
+	if !changed && !s.lastReloadAt.IsZero() {
+		// A removal leaves no newer file. Drop only confirmed disk items,
+		// not unrelated unsaved work or local deletion records.
+		if present < len(s.persisted) {
+			for id := range s.persisted {
+				i, ok := slices.BinarySearchFunc(items, id+".json", func(entry os.DirEntry, name string) int {
+					return strings.Compare(entry.Name(), name)
+				})
+				if !ok || items[i].IsDir() {
+					delete(s.items, id)
+					delete(s.persisted, id)
+				}
+			}
+		}
 		return
 	}
 
-	s.lastDirMod = time.Now()
+	s.lastReloadAt = time.Now()
 	_ = s.loadFromDisk()
 }
 
@@ -470,13 +512,6 @@ func WithDescription(description string) UpdateOption {
 	}
 }
 
-// WithActiveForm sets the item activeForm
-func WithActiveForm(activeForm string) UpdateOption {
-	return func(t *Item) {
-		t.ActiveForm = activeForm
-	}
-}
-
 // WithOwner sets the item owner
 func WithOwner(owner string) UpdateOption {
 	return func(t *Item) {
@@ -500,20 +535,6 @@ func WithMetadata(metadata map[string]any) UpdateOption {
 	}
 }
 
-// WithAddBlocks adds item IDs that this item blocks
-func WithAddBlocks(ids []string) UpdateOption {
-	return func(t *Item) {
-		t.Blocks = appendUnique(t.Blocks, ids)
-	}
-}
-
-// WithAddBlockedBy adds item IDs that block this item
-func WithAddBlockedBy(ids []string) UpdateOption {
-	return func(t *Item) {
-		t.BlockedBy = appendUnique(t.BlockedBy, ids)
-	}
-}
-
 // normalizeItemSlices ensures Blocks and BlockedBy are non-nil slices.
 func normalizeItemSlices(t *Item) {
 	if t.Blocks == nil {
@@ -524,27 +545,19 @@ func normalizeItemSlices(t *Item) {
 	}
 }
 
-// FindByMetadata returns a copy of the first non-deleted item whose metadata[key] equals want.
-// Returns nil if no match is found.
-func (s *Store) FindByMetadata(key, want string) *Item {
-	if want == "" {
+// FindByBackgroundTaskID returns a copy of the live tracker item mirroring id,
+// or nil if no item tracks that background task.
+func (s *Store) FindByBackgroundTaskID(id string) *Item {
+	if id == "" {
 		return nil
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	for _, t := range s.items {
-		if t.Status == StatusDeleted {
-			continue
-		}
-		if t.Metadata == nil {
-			continue
-		}
-		if v, ok := t.Metadata[key]; ok {
-			if str, ok := v.(string); ok && str == want {
-				cp := *t
-				return &cp
-			}
+		if t.Status != StatusDeleted && BackgroundTaskID(t) == id {
+			cp := *t
+			return &cp
 		}
 	}
 	return nil
@@ -559,19 +572,4 @@ func compareNumericIDs(a, b string) bool {
 		return na < nb
 	}
 	return a < b
-}
-
-// appendUnique appends ids to slice, skipping duplicates
-func appendUnique(slice, ids []string) []string {
-	existing := make(map[string]bool, len(slice))
-	for _, id := range slice {
-		existing[id] = true
-	}
-	for _, id := range ids {
-		if !existing[id] {
-			slice = append(slice, id)
-			existing[id] = true
-		}
-	}
-	return slice
 }

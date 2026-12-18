@@ -4,14 +4,16 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/genai-io/san/internal/setting"
 )
 
 // Registry manages agent definitions.
 type Registry struct {
 	mu           sync.RWMutex
 	agents       map[string]*AgentConfig
-	userStore    *AgentStore     // User-level enabled/disabled states
-	projectStore *AgentStore     // Project-level enabled/disabled states
+	userStore    *disabledStore  // User-level enabled/disabled states
+	projectStore *disabledStore  // Project-level enabled/disabled states
 	personaAllow map[string]bool // active persona's visible-agent allow-list (nil = no restriction)
 	cwd          string          // Current working directory
 }
@@ -59,12 +61,6 @@ func (r *Registry) LookupAgent(name string) (config *AgentConfig, exists, enable
 	return config, true, !r.isDisabledInternal(lowerName)
 }
 
-// ResolveEnabledAgent returns an enabled agent configuration by exact name.
-func (r *Registry) ResolveEnabledAgent(name string) (*AgentConfig, bool) {
-	config, exists, enabled := r.LookupAgent(name)
-	return config, exists && enabled
-}
-
 // ListConfigs returns all registered agent configurations that are visible
 // under the active persona allow-list.
 func (r *Registry) ListConfigs() []*AgentConfig {
@@ -86,8 +82,8 @@ func (r *Registry) InitStores(cwd string) error {
 	defer r.mu.Unlock()
 
 	r.cwd = cwd
-	r.userStore = NewUserAgentStore()
-	r.projectStore = NewProjectAgentStore(cwd)
+	r.userStore = newUserDisabledStore()
+	r.projectStore = newProjectDisabledStore(cwd)
 	return nil
 }
 
@@ -119,42 +115,32 @@ func (r *Registry) IsEnabled(name string) bool {
 	return true
 }
 
-// SetEnabled sets the enabled state for an agent at the specified level.
-// Used by internal/app's agentRegistryAdapter.
-func (r *Registry) SetEnabled(name string, enabled bool, userLevel bool) error {
+// SetEnabled enables or disables an agent in scope's agents file.
+func (r *Registry) SetEnabled(name string, enabled bool, scope setting.Scope) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-
-	lowerName := strings.ToLower(name)
-
-	if userLevel {
-		if r.userStore != nil {
-			return r.userStore.SetDisabled(lowerName, !enabled)
-		}
-	} else {
-		if r.projectStore != nil {
-			return r.projectStore.SetDisabled(lowerName, !enabled)
-		}
+	if s := r.store(scope); s != nil {
+		return s.SetDisabled(strings.ToLower(name), !enabled)
 	}
 	return nil
 }
 
-// GetDisabledAt returns the disabled agents from the specified level.
-// Used by internal/app's agentRegistryAdapter.
-func (r *Registry) GetDisabledAt(userLevel bool) map[string]bool {
+// DisabledAt returns the agents disabled in scope.
+func (r *Registry) DisabledAt(scope setting.Scope) map[string]bool {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-
-	if userLevel {
-		if r.userStore != nil {
-			return r.userStore.GetDisabled()
-		}
-	} else {
-		if r.projectStore != nil {
-			return r.projectStore.GetDisabled()
-		}
+	if s := r.store(scope); s != nil {
+		return s.Disabled()
 	}
 	return make(map[string]bool)
+}
+
+// store is the agents store for scope; nil before InitStores.
+func (r *Registry) store(scope setting.Scope) *disabledStore {
+	if scope == setting.ScopeUser {
+		return r.userStore
+	}
+	return r.projectStore
 }
 
 // LoadPersona restricts the visible agent set to an allow-list while a persona
@@ -201,17 +187,15 @@ func (r *Registry) isDisabledInternal(name string) bool {
 	return false
 }
 
-// GetAgentsSection returns the body of the agents directory for the system
-// prompt. Only enabled agents, sorted by name (deterministic output).
-//
-// Returns plain body text without the outer XML tag; the system catalog
-// wraps it in <agents>…</agents>.
-func (r *Registry) GetAgentsSection() string {
+// AgentCatalog returns discovery metadata for the Agent tool description.
+// Only enabled definitions are listed, sorted by name. Full prompts, models,
+// tool rules and permission modes are not included.
+func (r *Registry) AgentCatalog() string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	type entry struct {
-		name, desc, whenToUse, tools string
+		name, desc, whenToUse string
 	}
 
 	var entries []entry
@@ -219,15 +203,10 @@ func (r *Registry) GetAgentsSection() string {
 		if r.isDisabledInternal(name) {
 			continue
 		}
-		toolsDesc := "*"
-		if config.AllowTools != nil {
-			toolsDesc = strings.Join(config.AllowTools.DisplayNames(), ", ")
-		}
 		entries = append(entries, entry{
 			name:      config.Name,
-			desc:      config.Description,
-			whenToUse: config.WhenToUse,
-			tools:     toolsDesc,
+			desc:      strings.Join(strings.Fields(config.Description), " "),
+			whenToUse: strings.Join(strings.Fields(config.WhenToUse), " "),
 		})
 	}
 
@@ -240,21 +219,15 @@ func (r *Registry) GetAgentsSection() string {
 	})
 
 	var sb strings.Builder
-	sb.WriteString("Available agents for the Agent tool:\n\n")
+	sb.WriteString("Available predefined agents:\n\n")
 	for i, e := range entries {
 		sb.WriteString("- " + e.name + ": " + e.desc)
 		if e.whenToUse != "" {
 			sb.WriteString("\n  Use when: " + e.whenToUse)
 		}
-		sb.WriteString("\n  Tools: " + e.tools)
 		if i < len(entries)-1 {
 			sb.WriteString("\n")
 		}
 	}
 	return sb.String()
-}
-
-// PromptSection returns the rendered prompt section for available agents.
-func (r *Registry) PromptSection() string {
-	return r.GetAgentsSection()
 }

@@ -1,154 +1,158 @@
 # Inspector
 
-The **Inspector** is a local web UI for exploring and debugging san code
-session transcripts. It reads the JSONL transcript files stored under
-`~/.cube/projects/` and presents every event — user messages, model
-responses, tool calls, system events, and harness state — as an
-inspectable timeline. Think of it as "conversation forensics" for your
-agent runs.
+The **Inspector** is a local web UI for exploring cube's native session events:
+messages, model requests, tool calls, permissions, hooks and harness state. It
+reads committed JSONL batches beneath `~/.cube/projects/` without acquiring a
+session writer or modifying session data.
 
-![Inspector UI](images/inspector.png)
+![Inspector UI](../images/inspector.png)
 
 ## Quick Start
 
 ```bash
 cube inspector
-```
 
-This starts a localhost-only web server on a random port and opens the
-inspector in your default browser. Press `Ctrl-C` to stop.
-
-```bash
 # Pin a specific port
 cube inspector --addr 127.0.0.1:38080
 
-# Print the URL but don't open the browser
+# Print the URL without opening a browser
 cube inspector --no-open
 ```
 
-> **Security note:** The inspector binds to loopback addresses only
-> (`127.0.0.1`, `::1`, `localhost`). Transcripts contain everything the
-> model saw, including secrets in tool inputs — binding to a non-loopback
-> address is rejected. The API itself is unauthenticated, so treat the
-> bound port as trusted: avoid running the inspector on a shared
-> multi-user host, and stop it (`Ctrl-C`) when you're done.
+The command starts a loopback-only server on a random port and opens your browser
+unless `--no-open` is set. Press `Ctrl-C` to stop.
 
-## What You Can Do
+> **Security:** Session events and request blobs can contain everything a model
+> saw, including sensitive tool inputs. Non-loopback bind addresses are rejected.
+> The local API has no authentication: treat the port as trusted, avoid shared
+> multi-user hosts and stop the server when finished.
 
-### Browse Sessions
+## Browse and inspect
 
-The left sidebar lists all past sessions for the current project
-directory. Click any session to load its transcript.
+The sidebar lists live sessions of the canonical project, ten per page. Use
+**Previous** and **Next** to browse, or **Refresh** to see newly created sessions.
+Git worktrees share one project; unrelated clones and non-Git directories do not.
+The sidebar uses the latest user message unless the session was explicitly
+renamed. It does not use generated titles. If no title is available within the
+replay budget, the row shows **Untitled session**. Hover to see the session ID.
+Unsupported sessions remain available for diagnosis.
 
-### Navigate the Timeline
+The timeline exposes thirteen event families: session creation/update, native
+messages, context compaction, inference start/finish, permission decisions, tool
+finishes, instruction/toolset/skill catalogues, hook finishes and annotations.
+Use the filters under **Timeline** to focus on related events. Rows show a short
+name, a preview, and any recorded outcome. Unmapped types display their raw event
+names. Full hook commands and system reminders remain in the details. Sequence
+positions are stable within each session and are not JSONL line numbers: one
+committed line may contain multiple events.
 
-The center panel displays every record in the transcript as a
-chronological timeline. Filter chips at the top — `message`, `tool`,
-`system`, `inference`, `state`, `hook`, `permission` — let you show or
-hide each event type so you can focus on what matters:
+Select a session on the left and a step in **Timeline** to see its recorded details
+on the right. Use **Expand** to give the details more room without changing the
+selected step; **Restore** or `Esc` returns to the original layout. Message steps
+show the ordered native blocks. Permission and tool steps link to the requested invocation; tool
+finishes show any recorded file diff, shell output or agent result separately
+from what was returned to the model. Source links jump to the referenced event.
 
-- **message** — user input, piped text, and model responses (text and
-  thinking)
-- **tool** — tool calls the model made, with arguments and results
-- **system** — system-prompt section changes
-- **inference** — each request sent to the model (the "what did the model
-  see?" record; carries the integrity checks below)
-- **state** — session state changes
-- **hook** — hook executions
-- **permission** — permission prompts and decisions
+The details pane shows **Model input** on a request and **Model output** on its
+response (also visible from the request). Other steps open with **Context**, the
+session state after the selected step, not a recorded model request. **Event**
+and **Raw batch** are collapsed until opened. **Raw batch** shows stored events,
+not the model request. In JSON views, expand objects and arrays one level at a
+time. **Original JSON** preserves the exact text for copying or checking the
+record. The formatted message view groups reminders for readability. Transport
+failures report checked batches and bounded unvalidated text.
 
-### Inspect Raw Records
+## Reconstruct the model request
 
-Click any record to see its raw JSON in the detail pane (right panel).
-This is the exact JSONL line as written to disk — no transformation, no
-hidden fields.
+At `inference.start`, the inspector asks the session backend for the request that
+was admitted at that exact historical prefix. A conversation request reconstructs
+instructions, tool schemas and repaired active native messages; a standalone
+request loads its immutable, verified blob. Current settings and later catalogue
+changes do not substitute for the historical input. In **Model input**, expand
+**Raw SDK request** to inspect the exact message and content-block boundaries
+before the provider driver encodes them. This is not a captured HTTP body.
 
-### Examine the System Prompt
+For other events, historical context includes changes made by the selected step.
+The separate **Session history** view shows all committed messages through the
+indicated step, including turns before compaction. Native images, provider
+signatures, encrypted reasoning and content ordering are retained. Unsupported
+event versions or invalid provenance fail validated replay instead of being
+silently skipped.
 
-At any record, you can open the **System Prompt overlay** to see the
-full system prompt that was active at that moment. This includes all
-sections injected by the harness: personas, skills, project memory
-(`CUBE.md` / `CLAUDE.md`), and MCP server prompts. (Tool schemas are not
-part of the system prompt — see Replay State below for those.)
+## Outcomes and interrupted work
 
-### Replay State
+Request and response rows link to each other. An [Aside](../concepts/aside.md)
+is labeled **Model Request · Aside — Auto Memory** and
+**Model Response · Aside — Auto Memory**, or **Model Request · Aside — Auto Skill**
+and **Model Response · Aside — Auto Skill**. For Auto Memory, the Event details
+distinguish **Recall** from **Update**.
 
-Selecting a record reconstructs the model's complete context at that
-point and shows it in the detail pane (right). For `inference.requested`
-records it loads automatically; for any other record, click **Show
-cumulative context at this record** to expand it. The reconstructed state
-includes:
-- **System prompt** — full text with all injected sections
-- **Tool schemas** — JSON Schema definitions for every tool available
-- **Active message chain** — the exact messages in context (respecting
-  compaction boundaries and system-reminder injection)
+In **Raw SDK request**, Recall starts with the index preview. Update appends
+its instructions and preview after the main prefix. A truncated preview has a
+separate `…` hint block. Follow-up requests show the model's index read or
+search and Cube's reply. Update can also request note bodies, one block per
+file. Only a source-linked **Accepted result** confirms a write.
 
-### Integrity Checking
+**Update SDK prefix** compares the admitted request, excluding the task message
+and any read exchanges, against a completed main request on the same provider
+and model plus its recorded final assistant output. It checks the system prompt,
+ordered tool definitions, and native messages before provider encoding, ignoring
+local message IDs. A match links to the compared request and counts matching
+messages, including the assistant output. It is not evidence of a provider cache
+hit.
 
-At each inference request (`inference.requested`), the inspector
-recomputes digests of the replayed state and compares them against what
-was recorded:
-- **System prompt digest** — SHA-256 of the assembled system prompt
-- **Tools digest** — SHA-256 of the serialized tool schemas
-- **Message IDs** — ordered list of message identifiers
+In **Model output**, cache-read and cache-write tokens come from the response's
+reported usage. A positive cache-read count is a reported hit; zero is an
+explicit zero. **Not reported** means the usage record lacks that count;
+**Unavailable** means there is no usage record. Cache writes are not cache hits.
+Expand **Raw usage** to inspect the recorded values.
 
-Mismatches are flagged with a **BAD** badge, showing exactly which
-messages are missing or extra. This is useful for debugging compaction
-bugs, harness injection issues, or unexpected state drift.
+For an Aside, **Raw model output** shows what the model returned, and
+**Accepted result** shows recorded results with links to their source-linked
+annotations or messages. A completed model call does not mean Cube applied its
+output. If no accepted result was recorded, Inspector says so; older records
+may have an accepted reply annotation but no raw output.
+Each retry has its own start and finish; a missing finish is not a response.
 
-### Live Tail
+A `permission.decide` explains the actual authority and, where shown, the human
+question snapshot. `tool.finish` records an execution outcome, raw display details
+and child-session correlation. Missing finishes do not prove failure: an allowed
+call without a committed finish has an unknown outcome. Inspection never reruns
+models, hooks or tools.
 
-When you have an active san code session running in another terminal, the
-inspector live-tails new records via Server-Sent Events (SSE). Just open
-the session — the inspector subscribes automatically and new records
-appear in the timeline as they are written to disk. The status indicator
-in the header reads **recording** while the stream is connected.
+## Live Tail
 
-## UI Layout
+Opening a running session subscribes to SSE. Only complete committed batches
+appear. Partial suffixes wait for completion; corruption or replacement of the
+previously checked prefix ends the stream with a diagnostic rather than splicing
+unrelated histories. Browser request generations fence stale selections and
+reconnection deduplicates stable identities.
 
-| Area | What It Shows |
-|------|---------------|
-| **Sidebar** (left) | Session list: project sessions sorted by date |
-| **Timeline** (center) | Chronological record stream with filter chips |
-| **Detail** (right) | Raw JSON for the selected record; for inference records, the reconstructed context (system + tools + messages) |
-| **System Prompt overlay** | Full system prompt at a given point in time |
+## Storage and API
 
-## How It Works
+The server reads:
 
-1. `cube inspector` starts an HTTP server bound to loopback.
-2. The server reads transcript JSONL files from
-   `~/.cube/projects/<encoded-cwd>/transcripts/`.
-3. The embedded SPA (single-page application) fetches session lists and
-   records via a REST API, and subscribes to live updates via SSE.
-4. The **replay engine** (`replay.go`) walks the event log from the
-   beginning to reconstruct the model's full context at any record index.
-   Results are cached in an LRU (capacity 64) so timeline scrubbing stays
-   fast.
-5. All processing is read-only — transcripts on disk are never modified.
+```text
+~/.cube/projects/<project>/sessions/<session-id>/events.jsonl
+```
 
-## API Endpoints
-
-The inspector's HTTP API is designed for its own UI, but you can call it
-directly for scripting:
+There is no older-format reader or fallback to `transcripts/`; sessions written
+by earlier versions remain on disk untouched and are not discovered.
 
 | Method | Path | Description |
-|--------|------|-------------|
-| `GET` | `/` | The inspector SPA |
-| `GET` | `/api/sessions` | List all sessions for the project |
-| `GET` | `/api/sessions/{id}/records?after=N` | Transcript records as NDJSON, paginated |
-| `GET` | `/api/sessions/{id}/stream` | SSE live-tail of new records |
-| `GET` | `/api/sessions/{id}/state/{recordID}` | Replayed state at a given record |
+|---|---|---|
+| `GET` | `/` | Embedded inspector SPA |
+| `GET` | `/api/sessions` | Page of live sessions (`items` plus optional `next` cursor) |
+| `GET` | `/api/sessions/{id}/records` | JSON with committed SDK batches, tails and any diagnostics |
+| `GET` | `/api/sessions/{id}/stream` | SSE of committed batches |
+| `GET` | `/api/sessions/{id}/state/{seq}` | Validated native context and, for an inference start, its request |
+| `GET` | `/api/sessions/{id}/request/{seq}` | Historical request as admitted to the SDK, before provider encoding |
 
-## Flags
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--addr` | `127.0.0.1:0` | Bind address (loopback only; random port by default) |
-| `--no-open` | `false` | Print the URL without launching the browser |
+Listing, state reconstruction and streaming do not modify logs, attrs, locks or
+cache files. Server shutdown drains requests; each stream stops with its request.
 
 ## See Also
 
-- [Package design doc](../packages/2-feature/inspector.md) — internals and contracts
-- [Session transcripts](../packages/2-feature/session.md) — the JSONL format on disk
-- [Compaction](../concepts/compaction.md) — how context window compaction
-  interacts with transcript replay
+- [Inspector package](../packages/inspector.md) — contracts, tests and internals
+- [Sessions](../packages/session.md) — events, request blobs and lifecycle
+- [Compaction and resume](../concepts/context-management.md#compaction-and-resume) — active context versus full history

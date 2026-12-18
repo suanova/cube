@@ -35,11 +35,7 @@ func (p *ExaProvider) mcpEndpoint() string {
 	return exaMCPEndpoint
 }
 
-func (p *ExaProvider) Name() ProviderName   { return ProviderExa }
-func (p *ExaProvider) DisplayName() string  { return "Exa AI" }
-func (p *ExaProvider) RequiresAPIKey() bool { return false }
-func (p *ExaProvider) EnvVars() []string    { return []string{} }
-func (p *ExaProvider) IsAvailable() bool    { return true } // Always available, no API key needed
+func (p *ExaProvider) DisplayName() string { return "Exa AI" }
 
 // exaMCPRequest represents a JSON-RPC 2.0 request to Exa MCP
 type exaMCPRequest struct {
@@ -186,7 +182,7 @@ func (p *ExaProvider) Search(ctx context.Context, query string, opts SearchOptio
 // Returns the original body unchanged if no `data:` lines are found, so a
 // future server-side switch back to plain JSON would still work.
 func parseSSEMessage(body []byte) ([]byte, error) {
-	if !bytes.Contains(body, []byte("data:")) {
+	if !bytes.HasPrefix(body, []byte("data:")) && !bytes.Contains(body, []byte("\ndata:")) {
 		return body, nil
 	}
 

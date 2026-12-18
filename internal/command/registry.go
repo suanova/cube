@@ -9,50 +9,66 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/genai-io/san/internal/confdir"
-	"github.com/genai-io/san/internal/markdown"
+	"github.com/genai-io/san/internal/infra/confdir"
+	"github.com/genai-io/san/internal/infra/markdown"
 
 	"gopkg.in/yaml.v3"
 )
 
-// Info holds the metadata for a slash command (name, description, visibility).
+// Info holds the metadata for a slash command. A command left out of the
+// registry (but still handled) is hidden from the catalog.
 type Info struct {
 	Name        string
 	Description string
-	Hidden      bool
+	// Group places a built-in under a /help heading (see HelpGroups).
+	Group string
+	// AliasOf names the command this one dispatches to; /help lists the alias
+	// beside its target instead of as a separate row.
+	AliasOf string
 }
+
+// HelpGroups orders the /help headings that built-in commands belong to.
+var HelpGroups = []string{"Session", "Model & context", "Agents & automation", "Memory & instructions", "Extensions", "Settings"}
 
 // builtinCommands returns the static set of built-in command metadata.
 // This is the single source of truth for command names and descriptions.
 func builtinCommands() []Info {
 	return []Info{
-		{Name: "models", Description: "Select model and manage provider connections"},
-		{Name: "clear", Description: "Clear chat history"},
-		{Name: "fork", Description: "Fork current conversation into a new session"},
-		{Name: "resume", Description: "Resume a previous session (opens session selector)"},
-		{Name: "help", Description: "Show available commands"},
-		{Name: "tools", Description: "Manage available tools (enable/disable)"},
-		{Name: "skills", Description: "Manage skills (enable/disable/activate)"},
-		{Name: "agents", Description: "Manage available agents (enable/disable)"},
-		{Name: "identity", Description: "Alias of /persona — switch the active persona (/identity <name>, or /identity to open the picker)"},
-		{Name: "persona", Description: "Switch the active persona (/persona <name>, or /persona to open the picker)"},
-		{Name: "tokenlimit", Description: "View or set token limits for current model"},
-		{Name: "context", Description: "Show what is filling the context window, by category"},
-		{Name: "compact", Description: "Summarize conversation to reduce context size"},
-		{Name: "init", Description: "Initialize memory files (SAN.md, local, rules)"},
-		{Name: "memory", Description: "View and manage memory files (list/show/edit) with @import support"},
-		{Name: "mcp", Description: "Manage MCP servers (add/edit/remove/connect/list)"},
-		{Name: "plugin", Description: "Manage plugins (list/install/marketplace/enable/disable/info)"},
-		{Name: "reload-plugins", Description: "Reload plugins and refresh plugin-backed skills, agents, MCP, and hooks"},
-		{Name: "think", Description: "Toggle provider-native thinking effort"},
-		{Name: "loop", Description: "Schedule recurring or one-shot prompts and manage loop jobs"},
-		{Name: "search", Description: "Select search engine for web search"},
-		{Name: "config", Description: "Configure appearance and other settings"},
-		{Name: "evolve", Description: "Configure self-learning (skills & memory)"},
-		{Name: "autopilot", Description: "Configure the autopilot copilot (steers, system prompt, mission)"},
-		{Name: "goal", Description: "State a goal and let autopilot drive until it's met (/goal <text>, /goal clear)"},
-		{Name: "name", Description: "Set or change the name of the current conversation session"},
-		{Name: "quit", Description: "Exit the application (/exit also works)"},
+		{Name: "models", Description: "Select model and manage provider connections", Group: "Model & context"},
+		{Name: "clear", Description: "Clear chat history", Group: "Session"},
+		{Name: "tree", Description: "Browse and switch branches in this session (/tree label <name>)", Group: "Session"},
+		{Name: "fork", Description: "Fork current conversation into a new session", Group: "Session"},
+		{Name: "resume", Description: "Resume a previous session (/resume named for named sessions only)", Group: "Session"},
+		{Name: "history", Description: "Browse session history and expand tool results", Group: "Session"},
+		{Name: "tasks", Description: "Inspect background tasks, review approvals and stop a task", Group: "Agents & automation"},
+		{Name: "help", Description: "Show available commands", Group: "Settings"},
+		{Name: "tools", Description: "Manage available tools (enable/disable)", Group: "Extensions"},
+		{Name: "skills", Description: "Manage skills (enable/disable/activate)", Group: "Extensions"},
+		{Name: "agents", Description: "Manage available agents (enable/disable)", Group: "Agents & automation"},
+		{Name: "identity", Description: "Switch the active persona (/identity <name>, or /identity to open the picker)", Group: "Agents & automation", AliasOf: "persona"},
+		{Name: "persona", Description: "Switch the active persona (/persona <name>, or /persona to open the picker)", Group: "Agents & automation"},
+		{Name: "context", Description: "Show what fills the context window · /context limit <window> <output> | reset to override it", Group: "Model & context"},
+		{Name: "compact", Description: "Summarize conversation to reduce context size", Group: "Model & context"},
+		{Name: "btw", Description: "Ask a side question, even mid-turn, without adding it to the conversation", Group: "Session"},
+		{Name: "recap", Description: "Recap where this session stands: the goal, now, and the next step", Group: "Session"},
+		{Name: "init", Description: "Initialize instruction files (AGENTS.md, local, rules)", Group: "Memory & instructions"},
+		{Name: "memory", Description: "Browse instruction files and repository memory (browse/list/show/edit/on/off)", Group: "Memory & instructions"},
+		{Name: "reflect", Description: "Configure Auto Memory, Auto Skill, and Recap, or run a memory update", Group: "Memory & instructions"},
+		{Name: "mcp", Description: "Manage MCP servers (add/edit/remove/connect/list)", Group: "Extensions"},
+		{Name: "plugin", Description: "Manage plugins (list/install/marketplace/enable/disable/info)", Group: "Extensions"},
+		{Name: "reload-plugins", Description: "Reload plugins and refresh plugin-backed skills, agents, MCP, and hooks", Group: "Extensions"},
+		{Name: "quota", Description: "Show the current model's subscription quota", Group: "Model & context"},
+		{Name: "think", Description: "Toggle provider-native thinking effort", Group: "Model & context"},
+		{Name: "loop", Description: "Schedule recurring or one-shot prompts and manage loop jobs", Group: "Agents & automation"},
+		{Name: "flow", Description: "Describe a goal to draft a Flow; review, run and recover saved blueprints", Group: "Agents & automation"},
+		{Name: "search", Description: "Select search engine for web search", Group: "Model & context"},
+		{Name: "settings", Description: "Configure appearance, permissions and other settings", Group: "Settings"},
+		{Name: "autopilot", Description: "Configure the autopilot copilot (steers, system prompt, mission)", Group: "Agents & automation"},
+		{Name: "goal", Description: "State a goal and let autopilot drive until it's met (/goal <text>, /goal clear)", Group: "Agents & automation"},
+		{Name: "trust", Description: "Trust this folder so its own hooks, MCP servers, plugins and allow rules apply", Group: "Settings"},
+		{Name: "name", Description: "Name this session; in a group also your member name (--role TEXT: what it owns)", Group: "Session"},
+		{Name: "group", Description: "Team up with your other sessions and message them", Group: "Agents & automation"},
+		{Name: "quit", Description: "Exit the application (/exit also works)", Group: "Session"},
 	}
 }
 
@@ -81,15 +97,15 @@ func ParseCommand(input string) (cmd string, args string, isCmd bool) {
 type commandScope int
 
 const (
-	scopeUser          commandScope = iota // ~/.cube/commands/
-	scopeUserPlugin                        // ~/.cube/plugins/*/commands/
-	scopeProjectPlugin                     // .cube/plugins/*/commands/
-	scopeProject                           // .cube/commands/
+	scopeUser          commandScope = iota // ~/.san/commands/
+	scopeUserPlugin                        // ~/.san/plugins/*/commands/
+	scopeProjectPlugin                     // .san/plugins/*/commands/
+	scopeProject                           // .san/commands/
 	scopeBuiltin                           // embedded in the binary (internal/command/prompts/)
 )
 
 // CustomCommand represents a user-defined slash command from
-// ~/.cube/commands/, .cube/commands/, or a plugin's commands/ directory.
+// ~/.san/commands/, .san/commands/, or a plugin's commands/ directory.
 // Unlike active skills, custom commands are never injected into the system
 // prompt — they only execute when the user explicitly invokes /name.
 type CustomCommand struct {
@@ -109,9 +125,9 @@ func (cc *CustomCommand) FullName() string {
 	return cc.Name
 }
 
-// GetInstructions reads the markdown body (excluding frontmatter) from disk,
+// Instructions reads the markdown body (excluding frontmatter) from disk,
 // or returns the embedded body for a builtin command.
-func (cc *CustomCommand) GetInstructions() string {
+func (cc *CustomCommand) Instructions() string {
 	if cc.FilePath == "" {
 		return cc.Body
 	}
@@ -152,10 +168,8 @@ func (s *Registry) Get(name string) (Info, bool) {
 		}
 	}
 	// Check custom commands.
-	for _, cmd := range s.loadAllCustomCommands() {
-		if cmd.FullName() == name || cmd.Name == name {
-			return Info{Name: cmd.FullName(), Description: cmd.Description}, true
-		}
+	if cmd, ok := s.LookupPromptCommand(name); ok {
+		return Info{Name: cmd.FullName(), Description: cmd.Description}, true
 	}
 	return Info{}, false
 }
@@ -192,59 +206,64 @@ func (s *Registry) List() []Info {
 	return all
 }
 
-func (s *Registry) ListCustom() []CustomCommand {
-	return s.loadAllCustomCommands()
-}
-
-func (s *Registry) GetMatching(prefix string) []Info {
+func (s *Registry) Matching(prefix string) []Info {
 	query := strings.ToLower(strings.TrimPrefix(prefix, "/"))
+	if strings.Contains(query, " ") {
+		return matchingSubcommands(query)
+	}
 	matches := make([]Info, 0)
-	seen := make(map[string]bool)
-
-	builtins := s.BuiltinNames()
-	for name, cmd := range builtins {
-		if fuzzyMatch(name, query) {
+	ranks := make(map[string]int)
+	add := func(cmd Info) {
+		if _, seen := ranks[cmd.Name]; seen {
+			return
+		}
+		if rank := matchRank(strings.ToLower(cmd.Name), query); rank >= 0 {
 			matches = append(matches, cmd)
-			seen[name] = true
+			ranks[cmd.Name] = rank
 		}
 	}
 
+	for _, cmd := range s.BuiltinNames() {
+		add(cmd)
+	}
 	for _, provider := range s.getDynamicInfoProviders() {
 		for _, cmd := range provider() {
-			if fuzzyMatch(strings.ToLower(cmd.Name), query) && !seen[cmd.Name] {
-				matches = append(matches, cmd)
-				seen[cmd.Name] = true
-			}
+			add(cmd)
 		}
 	}
-
-	customCmds := s.GetCustomCommands()
-	for _, cmd := range customCmds {
-		if fuzzyMatch(strings.ToLower(cmd.Name), query) {
-			if !seen[cmd.Name] {
-				matches = append(matches, cmd)
-				seen[cmd.Name] = true
-			}
-		}
+	for _, cmd := range s.CustomCommands() {
+		add(cmd)
 	}
 
+	// Closer matches first, so "/se" offers /search and /settings before
+	// /release; ties stay alphabetical.
 	sort.Slice(matches, func(i, j int) bool {
+		ri, rj := ranks[matches[i].Name], ranks[matches[j].Name]
+		if ri != rj {
+			return ri < rj
+		}
 		return matches[i].Name < matches[j].Name
 	})
 
 	return matches
 }
 
-func (s *Registry) IsCustomCommand(cmd string) (*CustomCommand, bool) {
-	for _, c := range s.loadAllCustomCommands() {
-		if c.FullName() == cmd || c.Name == cmd {
+func (s *Registry) LookupPromptCommand(cmd string) (*CustomCommand, bool) {
+	commands := s.loadAllCustomCommands()
+	for _, c := range commands {
+		if c.FullName() == cmd {
+			return &c, true
+		}
+	}
+	for _, c := range commands {
+		if c.Name == cmd {
 			return &c, true
 		}
 	}
 	return nil, false
 }
 
-func (s *Registry) GetCustomCommands() []Info {
+func (s *Registry) CustomCommands() []Info {
 	cmds := s.loadAllCustomCommands()
 	infos := make([]Info, 0, len(cmds))
 	for _, c := range cmds {
@@ -254,6 +273,15 @@ func (s *Registry) GetCustomCommands() []Info {
 		})
 	}
 	return infos
+}
+
+// DynamicCommands lists provider-backed commands such as invocable skills.
+func (s *Registry) DynamicCommands() []Info {
+	var out []Info
+	for _, provider := range s.getDynamicInfoProviders() {
+		out = append(out, provider()...)
+	}
+	return out
 }
 
 func (s *Registry) getDynamicInfoProviders() []func() []Info {
@@ -298,10 +326,10 @@ func appendBuiltinPromptCommands(cmds []CustomCommand) []CustomCommand {
 }
 
 // loadCustomCommandsFromDisk loads custom commands from all sources in priority order:
-// 1. ~/.cube/commands/        (user level, lowest priority)
-// 2. ~/.cube/plugins/*/commands/ (user-plugin)
-// 3. .cube/plugins/*/commands/   (project-plugin)
-// 4. .cube/commands/          (project level, highest priority)
+// 1. ~/.san/commands/        (user level, lowest priority)
+// 2. ~/.san/plugins/*/commands/ (user-plugin)
+// 3. .san/plugins/*/commands/   (project-plugin)
+// 4. .san/commands/          (project level, highest priority)
 // Higher-priority commands override lower-priority ones with the same full name.
 func (s *Registry) loadCustomCommandsFromDisk() []CustomCommand {
 	cmdMap := make(map[string]CustomCommand)
@@ -395,12 +423,37 @@ func defaultCustomCommand(path, defaultNamespace string) *CustomCommand {
 }
 
 // fuzzyMatch returns true if every character in pattern appears in str in order.
-func fuzzyMatch(str, pattern string) bool {
-	pi := 0
-	for si := 0; si < len(str) && pi < len(pattern); si++ {
-		if str[si] == pattern[pi] {
-			pi++
+// matchRank scores how closely name matches query: 0 exact, 1 prefix, 2 prefix
+// of a later word ("gre" in "myplugin:greet"), 3 substring, 4 in-order
+// subsequence, -1 no match.
+func matchRank(name, query string) int {
+	switch {
+	case name == query:
+		return 0
+	case strings.HasPrefix(name, query):
+		return 1
+	}
+	for i, r := range name {
+		if (r == '-' || r == ':' || r == '_' || r == ' ') && strings.HasPrefix(name[i+1:], query) {
+			return 2
 		}
 	}
-	return pi == len(pattern)
+	switch {
+	case strings.Contains(name, query):
+		return 3
+	case fuzzyMatch(name, query):
+		return 4
+	}
+	return -1
+}
+
+func fuzzyMatch(str, pattern string) bool {
+	for _, r := range pattern {
+		var found bool
+		_, str, found = strings.Cut(str, string(r))
+		if !found {
+			return false
+		}
+	}
+	return true
 }

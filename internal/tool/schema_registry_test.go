@@ -1,16 +1,18 @@
 package tool_test
 
 import (
+	"os"
 	"strings"
 	"testing"
 
 	"github.com/genai-io/san/internal/core"
+	infrashell "github.com/genai-io/san/internal/infra/shell"
 	"github.com/genai-io/san/internal/tool"
 
 	// Register the built-in tools so schemas resolve from the live registry —
 	// the same wiring the app uses. Without this blank import GetToolSchemas
 	// would find no registered tools.
-	_ "github.com/genai-io/san/internal/tool/registry"
+	_ "github.com/genai-io/san/internal/tool/register"
 )
 
 func findSchema(schemas []core.ToolSchema, name string) (core.ToolSchema, bool) {
@@ -22,12 +24,43 @@ func findSchema(schemas []core.ToolSchema, name string) (core.ToolSchema, bool) 
 	return core.ToolSchema{}, false
 }
 
-func TestManageableToolsIncludeConditionalEvolve(t *testing.T) {
-	if _, ok := findSchema(tool.GetToolSchemas(), tool.ToolEvolve); ok {
-		t.Fatal("Evolve must remain conditional in the model-facing default schemas")
+func TestToolGuidanceRespectsUserChoices(t *testing.T) {
+	schemas := tool.GetToolSchemasWith(tool.SchemaOptions{})
+	for name, phrases := range map[string][]string{
+		tool.ToolAskUserQuestion: {"skip settled choices", "accepted known issues", "new evidence materially changes risk or scope"},
+		tool.ToolSkill:           {"unless the user explicitly opts out"},
+		tool.ToolWrite:           {"Create documentation only when requested or required by the task or repository instructions"},
+	} {
+		schema, ok := findSchema(schemas, name)
+		if !ok {
+			t.Fatalf("missing schema %s", name)
+		}
+		for _, phrase := range phrases {
+			if !strings.Contains(schema.Description, phrase) {
+				t.Errorf("%s description missing %q", name, phrase)
+			}
+		}
 	}
-	if _, ok := findSchema(tool.GetManageableToolSchemasWith(tool.SchemaOptions{}), tool.ToolEvolve); !ok {
-		t.Fatal("Evolve is missing from the /tools-manageable schema set")
+}
+
+func TestFlowIsNotAModelTool(t *testing.T) {
+	if _, ok := tool.Get("Flow"); ok {
+		t.Fatal("Flow must not register a model tool")
+	}
+	if _, ok := findSchema(tool.GetToolSchemasWith(tool.SchemaOptions{}), "Flow"); ok {
+		t.Fatal("Flow must not appear in tool schemas")
+	}
+	if tool.IsParentOnlyTool("Flow") {
+		t.Fatal("Flow must not remain in the tool policy registry")
+	}
+}
+
+func TestGroupControlIsNotAModelTool(t *testing.T) {
+	if _, ok := tool.Get("Group"); ok {
+		t.Fatal("group control must not register a model tool")
+	}
+	if _, ok := findSchema(tool.GetToolSchemasWith(tool.SchemaOptions{}), "Group"); ok {
+		t.Fatal("group control must not appear in the tool catalog")
 	}
 }
 
@@ -36,16 +69,28 @@ func TestManageableToolsIncludeConditionalEvolve(t *testing.T) {
 // registered tool that describes itself, so a tool can't silently vanish from
 // the model's view because its schema and implementation drifted apart.
 func TestBuiltinToolsAllRegistered(t *testing.T) {
-	schemas := tool.GetToolSchemas()
+	schemas := tool.GetToolSchemasWith(tool.SchemaOptions{})
 	for _, name := range []string{
 		tool.ToolRead, tool.ToolWebFetch, tool.ToolWebSearch,
-		tool.ToolEdit, tool.ToolWrite, tool.ToolBash, tool.ToolAskUserQuestion,
+		tool.ToolEdit, tool.ToolWrite, tool.ToolAskUserQuestion,
 		tool.ToolSkill, tool.ToolAgent, tool.ToolAgentStop, tool.ToolSendMessage,
-		tool.ToolTaskCreate, tool.ToolTaskGet, tool.ToolTaskUpdate,
 		tool.ToolCron,
 	} {
 		if _, ok := findSchema(schemas, name); !ok {
 			t.Errorf("built-in tool %q is missing from GetToolSchemas output", name)
+		}
+	}
+	// One shell tool per shell the platform offers; Bash alone when none is.
+	want := map[string]bool{}
+	for _, shell := range infrashell.Shells() {
+		want[shell.Kind.ToolName()] = true
+	}
+	if len(want) == 0 {
+		want[tool.ToolBash] = true
+	}
+	for _, name := range []string{tool.ToolBash, tool.ToolPowerShell} {
+		if _, got := findSchema(schemas, name); got != want[name] {
+			t.Errorf("shell tool %s registered = %v, want %v", name, got, want[name])
 		}
 	}
 }
@@ -57,17 +102,13 @@ func TestBuiltinToolsAllRegistered(t *testing.T) {
 // the model — the exact schema/implementation drift this refactor removes.
 func TestBuiltinOrderCoversEveryRegisteredTool(t *testing.T) {
 	presented := make(map[string]bool)
-	for _, s := range tool.GetToolSchemas() {
+	for _, s := range tool.GetToolSchemasWith(tool.SchemaOptions{}) {
 		presented[s.Name] = true
 	}
 
-	// Tools deliberately kept out of builtinToolOrder. Evolve is injected
-	// per-turn with capability-tailored parameters (SchemaOptions.ExtraTools),
-	// never through the registry-sourced order. A new entry here must be a
-	// conscious decision, not a forgotten wiring step.
-	exempt := map[string]bool{
-		tool.ToolEvolve: true,
-	}
+	// Tools deliberately kept out of builtinToolOrder. A new entry here must be
+	// a conscious decision, not a forgotten wiring step.
+	exempt := map[string]bool{}
 
 	for _, name := range tool.List() {
 		// Resolve each registry entry back to its tool and compare on the
@@ -86,47 +127,28 @@ func TestBuiltinOrderCoversEveryRegisteredTool(t *testing.T) {
 	}
 }
 
-func TestGetToolSchemasUsesDirectoryGetter(t *testing.T) {
-	schemas := tool.GetToolSchemasWith(tool.SchemaOptions{
-		AgentDirectory: func() string {
-			return "Available agents for the Agent tool:\n\n- explorer: Read-only research"
-		},
-	})
-
-	agent, ok := findSchema(schemas, tool.ToolAgent)
+func TestAgentSchemaHasOneWorkerInterface(t *testing.T) {
+	agent, ok := findSchema(tool.GetToolSchemasWith(tool.SchemaOptions{}), tool.ToolAgent)
 	if !ok {
-		t.Fatal("Agent schema not found in GetToolSchemasWith output")
+		t.Fatal("Agent schema not found")
 	}
-	if !strings.Contains(agent.Description, "explorer: Read-only research") {
-		t.Errorf("Agent schema description missing directory entry, got: %s", agent.Description)
+	properties := agent.Definition.(map[string]any)["properties"].(map[string]any)
+	for _, removed := range []string{"mode", "model"} {
+		if _, exists := properties[removed]; exists {
+			t.Fatalf("Agent still exposes %s", removed)
+		}
 	}
-}
-
-// TestAgentDirectoryReevaluatedPerCall verifies the AgentDirectory getter is
-// invoked on each schema build, so toggling /agents produces an updated
-// description on the next rebuild.
-func TestAgentDirectoryReevaluatedPerCall(t *testing.T) {
-	directory := "v1"
-	getter := func() string { return directory }
-
-	first, _ := findSchema(tool.GetToolSchemasWith(tool.SchemaOptions{AgentDirectory: getter}), tool.ToolAgent)
-	directory = "v2"
-	second, _ := findSchema(tool.GetToolSchemasWith(tool.SchemaOptions{AgentDirectory: getter}), tool.ToolAgent)
-
-	if !strings.Contains(first.Description, "v1") {
-		t.Error("first build should embed directory v1")
+	if _, exists := properties["name"]; !exists {
+		t.Fatal("Agent lost its optional name")
 	}
-	if !strings.Contains(second.Description, "v2") {
-		t.Error("second build should embed directory v2 (getter must run each call)")
-	}
-	if strings.Contains(second.Description, "v1") {
-		t.Error("second build should NOT contain stale v1 directory")
+	if strings.Contains(agent.Description, "Available agent definitions") {
+		t.Fatal("Agent still exposes a type catalog")
 	}
 }
 
 func TestBuiltInToolSchemasAreOpenAICompatibleObjects(t *testing.T) {
-	for _, schema := range tool.GetToolSchemas() {
-		params, ok := schema.Parameters.(map[string]any)
+	for _, schema := range tool.GetToolSchemasWith(tool.SchemaOptions{}) {
+		params, ok := schema.Definition.(map[string]any)
 		if !ok {
 			t.Fatalf("%s parameters must be a JSON schema object map", schema.Name)
 		}
@@ -142,11 +164,11 @@ func TestBuiltInToolSchemasAreOpenAICompatibleObjects(t *testing.T) {
 }
 
 func TestAskUserQuestionSchemaRejectsEmptyQuestionsShape(t *testing.T) {
-	schema, ok := findSchema(tool.GetToolSchemas(), tool.ToolAskUserQuestion)
+	schema, ok := findSchema(tool.GetToolSchemasWith(tool.SchemaOptions{}), tool.ToolAskUserQuestion)
 	if !ok {
 		t.Fatal("AskUserQuestion schema not found")
 	}
-	params := schema.Parameters.(map[string]any)
+	params := schema.Definition.(map[string]any)
 	if got, ok := params["minProperties"].(int); !ok || got != 1 {
 		t.Fatalf("AskUserQuestion must require at least one input property, got %#v", params["minProperties"])
 	}
@@ -168,5 +190,23 @@ func TestAskUserQuestionSchemaRejectsEmptyQuestionsShape(t *testing.T) {
 	}
 	if got, ok := options["maxItems"].(int); !ok || got != 8 {
 		t.Fatalf("AskUserQuestion nested options must allow at most eight items, got %#v", options["maxItems"])
+	}
+}
+
+// With SAN_SHELL set — CI sets it to powershell on Windows — the model is
+// handed the tool named for that shell, and not the other.
+func TestShellToolFollowsSANShell(t *testing.T) {
+	var want string
+	switch os.Getenv("SAN_SHELL") {
+	case "powershell", "pwsh":
+		want = tool.ToolPowerShell
+	case "bash", "zsh":
+		want = tool.ToolBash
+	default:
+		t.Skip("SAN_SHELL is not set to a shell kind")
+	}
+	schemas := tool.GetToolSchemasWith(tool.SchemaOptions{})
+	if _, ok := findSchema(schemas, want); !ok {
+		t.Errorf("SAN_SHELL=%s, but the model was not given %s", os.Getenv("SAN_SHELL"), want)
 	}
 }

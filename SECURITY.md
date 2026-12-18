@@ -40,7 +40,7 @@ Cube is a CLI tool that:
 
 - Reads and writes files to your local filesystem
 - Sends prompts and code context to LLM providers (Anthropic, OpenAI, Google)
-- Stores session transcripts locally in `~/.cube/`
+- Stores session transcripts locally in `~/.cube/` (or `~/.san/` when using the legacy directory)
 
 **Do not** use Cube with untrusted extensions, MCP servers, or hooks
 without auditing them first.

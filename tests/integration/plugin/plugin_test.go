@@ -128,8 +128,8 @@ func TestRegistryLoad_AppliesEnabledStateFromSettings(t *testing.T) {
 	tmpCwd := t.TempDir()
 	t.Setenv("HOME", tmpHome)
 
-	pluginDir := filepath.Join(tmpHome, ".cube", "plugins", "test-plugin")
-	manifestDir := filepath.Join(pluginDir, ".cube-plugin")
+	pluginDir := filepath.Join(tmpHome, ".san", "plugins", "test-plugin")
+	manifestDir := filepath.Join(pluginDir, ".san-plugin")
 	if err := os.MkdirAll(manifestDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll(plugin manifest): %v", err)
 	}
@@ -145,7 +145,7 @@ func TestRegistryLoad_AppliesEnabledStateFromSettings(t *testing.T) {
 		t.Fatalf("WriteFile(manifest): %v", err)
 	}
 
-	settingsPath := filepath.Join(tmpHome, ".cube", "settings.json")
+	settingsPath := filepath.Join(tmpHome, ".san", "settings.json")
 	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o755); err != nil {
 		t.Fatalf("MkdirAll(settings): %v", err)
 	}
@@ -182,18 +182,18 @@ func TestClaudeCodeCompatibility(t *testing.T) {
 	}
 
 	// Check both manifests exist and are valid
-	cubeManifest := filepath.Join(testPluginDir, ".cube-plugin", "plugin.json")
+	sanManifest := filepath.Join(testPluginDir, ".cube-plugin", "plugin.json")
 	claudeManifest := filepath.Join(testPluginDir, ".claude-plugin", "plugin.json")
 
 	// Load and compare manifests
-	var cubeData, claudeData map[string]any
+	var sanData, claudeData map[string]any
 
-	cubeContent, err := os.ReadFile(cubeManifest)
+	sanContent, err := os.ReadFile(sanManifest)
 	if err != nil {
-		t.Fatalf("Failed to read Cube manifest: %v", err)
+		t.Fatalf("Failed to read San manifest: %v", err)
 	}
-	if err := json.Unmarshal(cubeContent, &cubeData); err != nil {
-		t.Fatalf("Failed to parse Cube manifest: %v", err)
+	if err := json.Unmarshal(sanContent, &sanData); err != nil {
+		t.Fatalf("Failed to parse San manifest: %v", err)
 	}
 
 	claudeContent, err := os.ReadFile(claudeManifest)
@@ -205,11 +205,11 @@ func TestClaudeCodeCompatibility(t *testing.T) {
 	}
 
 	// Verify they have the same core fields
-	if cubeData["name"] != claudeData["name"] {
-		t.Errorf("Name mismatch: Cube=%v, Claude=%v", cubeData["name"], claudeData["name"])
+	if sanData["name"] != claudeData["name"] {
+		t.Errorf("Name mismatch: San=%v, Claude=%v", sanData["name"], claudeData["name"])
 	}
-	if cubeData["version"] != claudeData["version"] {
-		t.Errorf("Version mismatch: Cube=%v, Claude=%v", cubeData["version"], claudeData["version"])
+	if sanData["version"] != claudeData["version"] {
+		t.Errorf("Version mismatch: San=%v, Claude=%v", sanData["version"], claudeData["version"])
 	}
 }
 
@@ -270,32 +270,32 @@ func TestInstalledPluginsV2Format(t *testing.T) {
 	}
 }
 
-func TestMarketplaceManager(t *testing.T) {
+func TestMarketplaces(t *testing.T) {
 	if testPluginDir == "" {
 		t.Skip("Test plugin directory not found")
 	}
 
 	tmpDir := t.TempDir()
 	// Use custom config dir to avoid modifying user's real configuration
-	manager := plugin.NewMarketplaceManagerWithConfig(tmpDir, tmpDir)
+	marketplaces := plugin.NewMarketplacesWithConfig(tmpDir, tmpDir)
 
 	// Use the parent directory of the test plugin (which contains test-plugin/)
 	pluginsParentDir := filepath.Dir(testPluginDir)
 
 	// Add a directory marketplace
-	err := manager.AddDirectory("test-local", pluginsParentDir)
+	err := marketplaces.AddDirectory("test-local", pluginsParentDir)
 	if err != nil {
 		t.Fatalf("AddDirectory() error = %v", err)
 	}
 
 	// List marketplaces
-	ids := manager.List()
+	ids := marketplaces.List()
 	if len(ids) != 1 {
 		t.Errorf("List() length = %d, want 1", len(ids))
 	}
 
 	// Get marketplace
-	entry, ok := manager.Get("test-local")
+	entry, ok := marketplaces.Get("test-local")
 	if !ok {
 		t.Fatal("Marketplace not found")
 	}
@@ -304,12 +304,12 @@ func TestMarketplaceManager(t *testing.T) {
 	}
 
 	// Remove marketplace
-	err = manager.Remove("test-local")
+	err = marketplaces.Remove("test-local")
 	if err != nil {
 		t.Fatalf("Remove() error = %v", err)
 	}
 
-	ids = manager.List()
+	ids = marketplaces.List()
 	if len(ids) != 0 {
 		t.Errorf("After remove, List() length = %d, want 0", len(ids))
 	}
@@ -331,7 +331,7 @@ func TestPluginAgentPaths(t *testing.T) {
 	}
 
 	// Get enabled plugins
-	enabled := registry.GetEnabled()
+	enabled := registry.ListEnabled()
 	if len(enabled) != 1 {
 		t.Fatalf("Expected 1 enabled plugin, got %d", len(enabled))
 	}

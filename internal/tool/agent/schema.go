@@ -7,46 +7,33 @@ import (
 	"github.com/genai-io/san/internal/tool"
 )
 
-// AgentTool describes itself with the available-agents directory embedded when
-// one is supplied at build time.
-var _ tool.AgentDirectoryAwareTool = (*AgentTool)(nil)
+var _ tool.AgentCatalogAwareTool = (*AgentTool)(nil)
 
-// Schema returns the model-facing tool definition for Agent, without an
-// available-agents directory. GetToolSchemasWith injects the directory via
-// SchemaWithAgentDirectory when one is available.
+// Schema returns the single model-facing Agent tool definition.
 func (t *AgentTool) Schema() core.ToolSchema {
 	return agentSchema("")
 }
 
-// SchemaWithAgentDirectory returns the Agent schema with the available-agents
-// directory embedded in the description. It satisfies tool.AgentDirectoryAwareTool
-// so the schema follows the live agent catalog on each rebuild. An empty
-// directory yields the same result as Schema.
-func (t *AgentTool) SchemaWithAgentDirectory(agentDirectory string) core.ToolSchema {
-	return agentSchema(agentDirectory)
+// SchemaWithAgentCatalog adds predefined-agent discovery metadata.
+func (t *AgentTool) SchemaWithAgentCatalog(agentCatalog string) core.ToolSchema {
+	return agentSchema(agentCatalog)
 }
 
-// agentSchema builds the Agent tool schema with the given agent-directory body
-// embedded directly in the description. The directory is rendered before the
-// usage notes so the LLM sees the available agent names right after the
-// opening line.
-func agentSchema(agentDirectory string) core.ToolSchema {
-	agentDirectory = strings.TrimSpace(agentDirectory)
-
+func agentSchema(agentCatalog string) core.ToolSchema {
 	var sb strings.Builder
-	sb.WriteString("Launch a subagent only when separate context or parallel execution materially helps. Handle clear, bounded work directly, even when it requires multiple tool calls.\n\n")
-	if agentDirectory != "" {
-		sb.WriteString("Available agent definitions:\n\n")
-		sb.WriteString(agentDirectory)
-		sb.WriteString("\n\n")
+	sb.WriteString("Delegate when the user requests it, or when it clearly helps and needs little prior context; otherwise work directly.\n\n")
+	if catalog := strings.TrimSpace(agentCatalog); catalog != "" {
+		sb.WriteString(catalog)
+		sb.WriteString("\n\nAfter deciding to delegate, use name to select a predefined agent or omit it for the default Agent. Catalog matches describe suitability, not invocation requirements.\n\n")
 	}
-	sb.WriteString("Brief the agent with all context it needs: the goal, relevant paths, constraints, and what is already known. Use explore for read-only investigation and edit for file changes.\n\n")
-	sb.WriteString("Launch independent agents concurrently. Use background mode only for work that does not block your next step. Verify the result before reporting it.")
+	sb.WriteString("Brief the agent with only task-local context: the goal, relevant paths, constraints, and known findings. Include the validation plan in the brief. Do not retry permission-denied commands; report the failed tool and reason to the parent.\n\n")
+	sb.WriteString("When delegating multiple independent tasks, launch them concurrently. For new work, use foreground execution when you need the result to proceed, and background execution when you can continue independent work. Do not duplicate delegated work. Verify the result before reporting it.\n\n")
+	sb.WriteString("Use SendMessage with the returned Task ID for follow-up; it keeps the original session and policy. Check uncertain side effects before retrying failed work.")
 
 	return core.ToolSchema{
 		Name:        "Agent",
 		Description: sb.String(),
-		Parameters:  agentToolParameters,
+		Definition:  agentToolParameters,
 	}
 }
 
@@ -55,7 +42,7 @@ var agentToolParameters = map[string]any{
 	"properties": map[string]any{
 		"prompt": map[string]any{
 			"type":        "string",
-			"description": "The task for the agent to perform",
+			"description": "A self-contained task brief with the goal, relevant paths, constraints, known findings, and validation plan.",
 		},
 		"description": map[string]any{
 			"type":        "string",
@@ -63,20 +50,23 @@ var agentToolParameters = map[string]any{
 		},
 		"name": map[string]any{
 			"type":        "string",
-			"description": "Choose an available agent, or name a new general-purpose agent for this task. New names are for display only.",
+			"description": "Optional name for this agent. New names label the task; an existing custom definition supplies its configuration.",
+		},
+		"allow_tools": map[string]any{
+			"type": "array", "items": map[string]any{"type": "string", "pattern": exactToolNamePattern}, "uniqueItems": true,
+			"description": "Limit tools by exact name, e.g. [\"Read\", \"mcp__codegraph__codegraph_explore\"], to keep unused tools out of the worker's context. Omit to inherit; [] selects none.",
+		},
+		"deny_tools": map[string]any{
+			"type": "array", "items": map[string]any{"type": "string", "pattern": exactToolNamePattern}, "uniqueItems": true,
+			"description": "Exclude tools by exact name. Overrides allow_tools.",
 		},
 		"run_in_background": map[string]any{
 			"type":        "boolean",
-			"description": "Set to true to run this agent in the background. You will be notified when it completes.",
+			"description": "Defaults to false for new work: foreground calls in the same batch run concurrently, and the batch waits for all results before your next inference. Set true when you can continue useful independent work without this result; background completion will be notified separately.",
 		},
 		"max_steps": map[string]any{
 			"type":        "number",
-			"description": "Maximum number of LLM inference steps. Defaults to 500; lower values are raised to 500.",
-		},
-		"mode": map[string]any{
-			"type":        "string",
-			"description": "Permission mode for the spawned agent: explore = read-only; edit = can modify files; default = use the named definition's configured mode, or inherit the parent session when name is empty.",
-			"enum":        []string{"explore", "edit", "default"},
+			"description": "Maximum number of LLM inference steps. A positive value overrides the execution budget. New work defaults to the selected agent's configured budget (500 unless configured otherwise).",
 		},
 	},
 	"required": []string{"description", "prompt"},
@@ -86,15 +76,15 @@ var agentToolParameters = map[string]any{
 func (t *AgentStopTool) Schema() core.ToolSchema {
 	return core.ToolSchema{
 		Name: t.Name(),
-		Description: `Stops a running background agent.
+		Description: `Stop a running or idle agent. Later messages cannot restart it.
 
 Only use the exact task_id returned when that agent was started. This tool cannot stop background Bash commands; use the process-group command reported by Bash instead.`,
-		Parameters: map[string]any{
+		Definition: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"task_id": map[string]any{
 					"type":        "string",
-					"description": "The exact Task ID of the running background agent to stop.",
+					"description": "The exact Task ID of the agent to stop.",
 				},
 				"reason": map[string]any{
 					"type":        "string",
@@ -110,25 +100,28 @@ Only use the exact task_id returned when that agent was started. This tool canno
 func (t *SendMessageTool) Schema() core.ToolSchema {
 	return core.ToolSchema{
 		Name: "SendMessage",
-		Description: `Send a message to another agent, routed by the broker. The message lands in the recipient's inbox and is read at its next step (a running subagent) or turn boundary (the main conversation).
-
-Recipients (to):
-- a running subagent's task id — steer or add information to a subagent that is still working.
-- "main" — from inside a subagent, send an interim note to the main conversation without ending your run.
-
-Notes:
-- Delivery is best-effort: a subagent that has finished (or never takes another step) will not see the message. A subagent's final result comes back on its own when it completes — do not use SendMessage for it.
-- The recipient sees the message as a user turn — make it self-contained.`,
-		Parameters: map[string]any{
+		Description: `Send a message to an agent's exact Task ID, "main", or a group member's name.
+- Running agents queue messages between steps. Only the owning main conversation can continue an idle or recoverable failed agent, after permission checks. Continuation runs in the background with the original history, tools, model, permissions, and step budget.
+- Stopped/killed agents, exhausted recovery budgets, missing history, and unknown IDs return errors; no replacement is created. Task IDs remain usable until process exit.
+- Acceptance is not acknowledgment or completion. Verify the result before relying on it.
+- Background Bash processes have no agent inbox; inspect their output and use shell tools to manage them.
+- Group members appear in the <group> reminder. The result explains whether delivery waits for a step, user input, or session resume.
+- Keep messages brief, self-contained, and actionable: send only what the recipient needs to decide or act, or explicitly requested. Messages are from you, not the recipient's user.
+- No routine progress, test-pass updates, repeated blockers, acknowledgment/reply loops, or pre-sent final results; completion delivers the final result automatically.`,
+		Definition: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"to": map[string]any{
 					"type":        "string",
-					"description": "Recipient address: a running subagent's task id, or \"main\".",
+					"description": "An existing agent's exact task ID, \"main\", or a group member's name without \"@\".",
+				},
+				"subject": map[string]any{
+					"type":        "string",
+					"description": "Optional: one line, under ten words, on what the message is about. The recipient's user sees it; without it they see only who wrote.",
 				},
 				"message": map[string]any{
 					"type":        "string",
-					"description": "The message to deliver. Self-contained — the recipient reads it as a user turn.",
+					"description": "The message body: just what you have to say.",
 				},
 			},
 			"required": []string{"to", "message"},

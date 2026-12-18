@@ -26,23 +26,23 @@ changes are skipped — format those manually with `make format`.
 
 ### Prerequisites
 
-- Go 1.25+
+- Go 1.26+
 - An LLM API key (Anthropic, OpenAI, or Google)
 
 ### Project Structure
 
 ```
-cmd/               # Binary entrypoints (cmd/cube)
-docs/              # Documentation (architecture.md + packages/ + concepts/ + reference/ + guides/ + operations/)
-internal/          # All Go code; see docs/reference/package-map.md for the full table
-tools/             # Developer tooling (layercheck, …)
+cmd/               # Binary entry point (cmd/cube)
+docs/              # Documentation (features, guides, concepts, packages, and operations)
+internal/          # All Go code; see docs/packages/package-map.md for the full table
+devtools/          # Developer tooling (layercheck, …)
 tests/integration/ # Cross-package behavioral tests
 notes/             # Work-in-progress plans (not durable docs)
 ```
 
-See [`docs/architecture.md`](docs/architecture.md) for primitives and
-the runtime model. See [`docs/reference/package-map.md`](docs/reference/package-map.md)
-and [`docs/reference/dependency-rules.md`](docs/reference/dependency-rules.md)
+See [`docs/concepts/architecture.md`](docs/concepts/architecture.md) for primitives and
+the runtime model. See [`docs/packages/package-map.md`](docs/packages/package-map.md)
+and [`docs/operations/dependency-rules.md`](docs/operations/dependency-rules.md)
 for the full package list, layer assignment, and import rules. New
 package contributions also need a [`docs/packages/<name>.md`](docs/packages/)
 following [`docs/packages/TEMPLATE.md`](docs/packages/TEMPLATE.md).
@@ -50,13 +50,13 @@ following [`docs/packages/TEMPLATE.md`](docs/packages/TEMPLATE.md).
 ### Run Tests
 
 ```bash
-GOCACHE=/private/tmp/cube-go-build-cache go test ./...
+go test ./...
 ```
 
 Transcript/session focused suites:
 
 ```bash
-GOCACHE=/private/tmp/cube-go-build-cache go test \
+go test \
   ./internal/session/... ./tests/integration/session/... ./tests/integration/cli/...
 ```
 
@@ -72,22 +72,17 @@ documented in [`docs/packages/session.md`](docs/packages/session.md).
 
 ```bash
 CUBE_DEBUG=1 ./cube
-# Logs written to ~/.cube/debug.log
+# Logs written to ~/.cube/debug.log (or the legacy ~/.san/ directory if in use)
 ```
 
 ## How to Contribute
 
-### Report Bugs
+### Report Bugs or Suggest Features
 
-Use the [Bug report](https://github.com/suanova/cube/issues/new?template=bug_report.yml)
-template. For security vulnerabilities, follow [SECURITY.md](SECURITY.md) instead —
-do not open a public issue.
-
-### Suggest Features
-
-Use the [Feature request](https://github.com/suanova/cube/issues/new?template=feature_request.yml)
-template. For open-ended ideas, start a
-[discussion](https://github.com/suanova/cube/discussions) first.
+For Cube-specific changes, open a [pull request](https://github.com/suanova/cube/pulls).
+For issues that also affect upstream San, use the [San issue tracker](https://github.com/genai-io/san/issues).
+For security vulnerabilities, follow [SECURITY.md](SECURITY.md) instead — do not
+open a public issue or pull request.
 
 ### Submit Code
 
@@ -140,4 +135,4 @@ See our [security policy](SECURITY.md) for private reporting instructions.
 
 ## Questions?
 
-Start a [discussion](https://github.com/suanova/cube/discussions). We're happy to help!
+For questions about a proposed Cube change, leave a comment on its pull request.

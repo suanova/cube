@@ -32,14 +32,6 @@ func (r *Registry) Register(tool Tool) {
 	r.tools[strings.ToLower(tool.Name())] = tool
 }
 
-// RegisterAlias adds an additional name that resolves to the same tool.
-// Use this for backward-compatible renames (e.g., AgentOutput → TaskOutput).
-func (r *Registry) RegisterAlias(alias string, tool Tool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.tools[strings.ToLower(alias)] = tool
-}
-
 // Unregister removes a tool by name. Returns true if the tool existed.
 func (r *Registry) Unregister(name string) bool {
 	r.mu.Lock()
@@ -80,12 +72,6 @@ func (r *Registry) Execute(ctx context.Context, name string, params map[string]a
 	return tool.Execute(ctx, params, cwd)
 }
 
-// PopSideEffect retrieves and removes the side effect for a tool call.
-func (r *Registry) PopSideEffect(toolCallID string) any { return PopSideEffect(toolCallID) }
-
-// PopResultDetails retrieves structured result data for a tool call.
-func (r *Registry) PopResultDetails(toolCallID string) any { return PopResultDetails(toolCallID) }
-
 // defaultRegistry is the package-level tool registry, populated at init time.
 var defaultRegistry = NewRegistry()
 
@@ -109,9 +95,4 @@ func Get(name string) (Tool, bool) {
 // as stored; order unspecified).
 func List() []string {
 	return defaultRegistry.List()
-}
-
-// Execute runs a tool from the default registry.
-func Execute(ctx context.Context, name string, params map[string]any, cwd string) toolresult.ToolResult {
-	return defaultRegistry.Execute(ctx, name, params, cwd)
 }

@@ -76,6 +76,12 @@ func TestBuildRule(t *testing.T) {
 			"Bash(git:status)",
 		},
 		{
+			"powershell command is kept whole",
+			"PowerShell",
+			map[string]any{"command": "Get-ChildItem  -Recurse\n  *.go"},
+			"PowerShell(Get-ChildItem -Recurse *.go)",
+		},
+		{
 			"read file",
 			"Read",
 			map[string]any{"file_path": "/path/to/file.txt"},
@@ -84,7 +90,7 @@ func TestBuildRule(t *testing.T) {
 		{
 			"edit file",
 			"Edit",
-			map[string]any{"path": "/path/to/file.go", "edits": []any{map[string]any{"oldText": "foo", "newText": "bar"}}},
+			map[string]any{"file_path": "/path/to/file.go", "old_string": "foo", "new_string": "bar"},
 			"Edit(/path/to/file.go)",
 		},
 		{
@@ -318,8 +324,8 @@ func Test_isDestructiveCommand(t *testing.T) {
 
 // The floor has two tiers. Everything on it needs a human wherever no judge is
 // watching; only the outer, git-recoverable tier may be weighed by the AutoPilot
-// judge, and it is the tier that reaches the judge marked Reviewable.
-func TestGitDiscardingTierIsFlooredButReviewable(t *testing.T) {
+// judge, and it is the tier that reaches the judge marked Judgeable.
+func TestGitDiscardingTierIsFlooredButJudgeable(t *testing.T) {
 	discarding := []string{
 		"git reset --hard HEAD", "git clean -fd", "git checkout -- .",
 		"git stash drop", "git stash clear", "git branch -D feature",
@@ -334,8 +340,8 @@ func TestGitDiscardingTierIsFlooredButReviewable(t *testing.T) {
 			t.Errorf("%q read as unrecoverable (%s); the judge can never weigh it", cmd, r)
 		}
 		d := (&Data{}).HasPermissionToUseTool("Bash", args, &SessionPermissions{Mode: ModeAutoPilot})
-		if d.Behavior != perm.Prompt || !d.Reviewable {
-			t.Errorf("%q = %v (reviewable=%v), want a reviewable prompt", cmd, d.Behavior, d.Reviewable)
+		if d.Behavior != perm.Prompt || !d.Judgeable {
+			t.Errorf("%q = %v (judgeable=%v), want a judgeable prompt", cmd, d.Behavior, d.Judgeable)
 		}
 	}
 
@@ -344,18 +350,18 @@ func TestGitDiscardingTierIsFlooredButReviewable(t *testing.T) {
 		t.Error("--force-with-lease should not be floored")
 	}
 
-	// The unrecoverable tier stays unreviewable: no judge may lift it.
+	// The unrecoverable tier stays unjudgeable: no judge may lift it.
 	args := map[string]any{"command": "rm -rf /tmp/x"}
 	if UnrecoverableReason("Bash", args) == "" {
 		t.Fatal("rm -rf should be unrecoverable")
 	}
-	if d := (&Data{}).HasPermissionToUseTool("Bash", args, &SessionPermissions{Mode: ModeAutoPilot}); d.Reviewable {
-		t.Error("rm -rf reached the judge as reviewable")
+	if d := (&Data{}).HasPermissionToUseTool("Bash", args, &SessionPermissions{Mode: ModeAutoPilot}); d.Judgeable {
+		t.Error("rm -rf reached the judge as judgeable")
 	}
 
 	// A write reaching outside the working directory is held for the same
 	// human, not handed to the judge. It is neither tier of the floor, so a
-	// classification that inferred "reviewable" from "not unrecoverable" would
+	// classification that inferred "judgeable" from "not unrecoverable" would
 	// quietly grant the judge a much larger say than the git tier it was for.
 	outside := (&Data{}).HasPermissionToUseTool("Write",
 		map[string]any{"file_path": "/etc/hosts"},
@@ -363,8 +369,31 @@ func TestGitDiscardingTierIsFlooredButReviewable(t *testing.T) {
 	if outside.Behavior != perm.Prompt {
 		t.Fatalf("write outside the working directory = %v, want a prompt", outside.Behavior)
 	}
-	if outside.Reviewable {
-		t.Error("write outside the working directory reached the judge as reviewable")
+	if outside.Judgeable {
+		t.Error("write outside the working directory reached the judge as judgeable")
+	}
+}
+
+func TestShellAutopilotPermissionPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		tool, name, command string
+		want                perm.Decision
+		judgeable           bool
+	}{
+		{"Bash", "read", `git status --short`, perm.Permit, false},
+		{"Bash", "review", `base=$(git rev-parse 'HEAD^') && git branch docs/update "$base"`, perm.Prompt, true},
+		{"Bash", "confirm", `rm -rf build`, perm.Prompt, false},
+		{"PowerShell", "read", `Get-ChildItem -Filter *.go`, perm.Permit, false},
+		{"PowerShell", "review", `$base = git rev-parse 'HEAD^'; if ($LASTEXITCODE -eq 0) { git branch docs/update $base }`, perm.Prompt, true},
+		{"PowerShell", "confirm", `Remove-Item -Recurse -Force build`, perm.Prompt, false},
+	} {
+		t.Run(tc.tool+"/"+tc.name, func(t *testing.T) {
+			args := map[string]any{"command": tc.command}
+			d := (&Data{}).HasPermissionToUseTool(tc.tool, args, &SessionPermissions{Mode: ModeAutoPilot})
+			if d.Behavior != tc.want || d.Judgeable != tc.judgeable {
+				t.Fatalf("got %+v; want %v, judgeable=%v", d, tc.want, tc.judgeable)
+			}
+		})
 	}
 }
 
@@ -511,13 +540,13 @@ func TestSensitivePathsRequireConfirmation(t *testing.T) {
 		{
 			"edit .git/hooks blocked even with AllowAllEdits",
 			"Edit",
-			map[string]any{"path": "/repo/.git/hooks/pre-commit"},
+			map[string]any{"file_path": "/repo/.git/hooks/pre-commit"},
 			perm.Prompt,
 		},
 		{
 			"edit .claude/settings blocked even with allow rule",
 			"Edit",
-			map[string]any{"path": "/repo/.claude/settings.json"},
+			map[string]any{"file_path": "/repo/.claude/settings.json"},
 			perm.Prompt,
 		},
 		{
@@ -529,7 +558,7 @@ func TestSensitivePathsRequireConfirmation(t *testing.T) {
 		{
 			"edit normal file allowed with session",
 			"Edit",
-			map[string]any{"path": "/repo/internal/main.go"},
+			map[string]any{"file_path": "/repo/internal/main.go"},
 			perm.Permit,
 		},
 	}
@@ -663,7 +692,7 @@ func TestCheckPermissionWithReason(t *testing.T) {
 		},
 		{
 			"sensitive path has reason",
-			"Edit", map[string]any{"path": "/repo/.git/hooks/pre-commit"},
+			"Edit", map[string]any{"file_path": "/repo/.git/hooks/pre-commit"},
 			perm.Prompt, "confirmation: .git/ directory",
 		},
 		{
@@ -701,7 +730,7 @@ func TestCheckPermissionWithReason_WorkingDirectoryConstraint(t *testing.T) {
 	}
 
 	d := settings.HasPermissionToUseTool("Edit", map[string]any{
-		"path": "/etc/passwd",
+		"file_path": "/etc/passwd",
 	}, session)
 
 	if d.Behavior != perm.Prompt {
@@ -712,38 +741,6 @@ func TestCheckPermissionWithReason_WorkingDirectoryConstraint(t *testing.T) {
 	}
 }
 
-func TestDenialTracking(t *testing.T) {
-	d := &DenialTracking{}
-
-	// Should not fallback initially
-	if d.ShouldFallbackToPrompting() {
-		t.Error("should not fallback initially")
-	}
-
-	// Record 2 denials - still no fallback
-	d.RecordDenial()
-	d.RecordDenial()
-	if d.ShouldFallbackToPrompting() {
-		t.Error("should not fallback after 2 denials")
-	}
-
-	// 3rd consecutive denial triggers fallback
-	shouldFallback := d.RecordDenial()
-	if !shouldFallback {
-		t.Error("should fallback after 3 consecutive denials")
-	}
-
-	// Success resets consecutive counter
-	d.RecordSuccess()
-	if d.ConsecutiveDenials != 0 {
-		t.Errorf("consecutive denials = %d after success, want 0", d.ConsecutiveDenials)
-	}
-	// But total denials remain
-	if d.TotalDenials != 3 {
-		t.Errorf("total denials = %d, want 3", d.TotalDenials)
-	}
-}
-
 func TestIsRootOrHomeRemoval(t *testing.T) {
 	trips := []string{
 		"rm -rf /", "rm -fr /", "rm -r /", "rm --recursive /",
@@ -751,6 +748,9 @@ func TestIsRootOrHomeRemoval(t *testing.T) {
 		"rm -rf $HOME", "rm -rf ${HOME}/",
 		"sudo rm -rf /", "sudo timeout 5 rm -rf /", "git diff && rm -rf ~",
 		`echo "$(rm -rf ~)"`, "echo `rm -rf /`",
+		"cd ~ && rm -rf .", "cd / && rm -rf *", "cd && rm -rf ./*", "cd $HOME; rm -rf .*",
+		"(cd ~ && sudo rm -rf *)", "pushd / && rm -r .",
+		"cd / && (rm -rf ./*)", "cd / && (cd /tmp); rm -rf ./*",
 	}
 	for _, cmd := range trips {
 		if !isRootOrHomeRemoval(cmd) {
@@ -761,6 +761,8 @@ func TestIsRootOrHomeRemoval(t *testing.T) {
 	passes := []string{
 		"rm -rf /tmp/x", "rm -rf ~/project", "rm file.txt", "rm -rf ./build",
 		"echo rm -rf /", "ls /", "git push --force origin main",
+		"cd ~/project && rm -rf .", "cd build && rm -rf *", "cd ~ && cd repo && rm -rf .",
+		"cd ~ && rm -rf build", "cd / && rm *",
 	}
 	for _, cmd := range passes {
 		if isRootOrHomeRemoval(cmd) {
@@ -786,7 +788,7 @@ func TestBypassPermissionsMode(t *testing.T) {
 	}{
 		{
 			"bypass allows normal edit",
-			"Edit", map[string]any{"path": "/repo/main.go"},
+			"Edit", map[string]any{"file_path": "/repo/main.go"},
 			perm.Permit,
 		},
 		{
@@ -821,7 +823,7 @@ func TestBypassPermissionsMode(t *testing.T) {
 		},
 		{
 			"bypass permits protected path writes",
-			"Edit", map[string]any{"path": "/repo/.git/hooks/pre-commit"},
+			"Edit", map[string]any{"file_path": "/repo/.git/hooks/pre-commit"},
 			perm.Permit,
 		},
 		{
@@ -869,7 +871,7 @@ func TestDontAskMode(t *testing.T) {
 		},
 		{
 			"dontAsk: edit auto-denied",
-			"Edit", map[string]any{"path": "/repo/main.go"},
+			"Edit", map[string]any{"file_path": "/repo/main.go"},
 			perm.Reject,
 		},
 		{
@@ -879,7 +881,7 @@ func TestDontAskMode(t *testing.T) {
 		},
 		{
 			"dontAsk: safe tools still allowed",
-			"TaskCreate", map[string]any{},
+			"AskUserQuestion", map[string]any{},
 			perm.Permit,
 		},
 	}
@@ -902,7 +904,7 @@ func TestAcceptEditsModeAllowsEditsButPromptsBash(t *testing.T) {
 		AllowedPatterns: make(map[string]bool),
 	}
 
-	if got := settings.CheckPermission("Edit", map[string]any{"path": "/repo/main.go"}, session); got != perm.Permit {
+	if got := settings.CheckPermission("Edit", map[string]any{"file_path": "/repo/main.go"}, session); got != perm.Permit {
 		t.Fatalf("acceptEdits Edit = %v, want Allow", got)
 	}
 	if got := settings.CheckPermission("Bash", map[string]any{"command": "go build ./..."}, session); got != perm.Prompt {
@@ -969,12 +971,12 @@ func TestWorkingDirectoryConstraint(t *testing.T) {
 	}{
 		{
 			"edit inside cwd allowed",
-			"Edit", map[string]any{"path": "/home/user/project/src/main.go"},
+			"Edit", map[string]any{"file_path": "/home/user/project/src/main.go"},
 			perm.Permit,
 		},
 		{
 			"edit outside cwd prompts",
-			"Edit", map[string]any{"path": "/etc/passwd"},
+			"Edit", map[string]any{"file_path": "/etc/passwd"},
 			perm.Prompt,
 		},
 		{
@@ -999,7 +1001,7 @@ func TestWorkingDirectoryConstraint(t *testing.T) {
 		},
 		{
 			"prefix attack blocked",
-			"Edit", map[string]any{"path": "/home/user/project-evil/file.go"},
+			"Edit", map[string]any{"file_path": "/home/user/project-evil/file.go"},
 			perm.Prompt,
 		},
 	}
@@ -1021,7 +1023,6 @@ func TestSafeToolAllowlist(t *testing.T) {
 	// in perm.IsSafeTool (tool/perm); this asserts the gate honors it.
 	allSafeTools := []string{
 		"Read", "WebFetch", "WebSearch", "LSP",
-		"TaskCreate", "TaskGet", "TaskUpdate",
 		"AskUserQuestion",
 	}
 
@@ -1035,7 +1036,7 @@ func TestSafeToolAllowlist(t *testing.T) {
 	}
 }
 
-func TestResolveHookAllow(t *testing.T) {
+func TestCanApproveByHook(t *testing.T) {
 	settings := &Data{
 		Permissions: PermissionSettings{
 			Allow: []string{"Bash(git:*)"},
@@ -1090,7 +1091,7 @@ func TestResolveHookAllow(t *testing.T) {
 		{
 			"sensitive path blocks edit .git",
 			"Edit",
-			map[string]any{"path": "/repo/.git/hooks/pre-commit"},
+			map[string]any{"file_path": "/repo/.git/hooks/pre-commit"},
 			false,
 		},
 		{
@@ -1119,9 +1120,9 @@ func TestResolveHookAllow(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := settings.ResolveHookAllow(tt.toolName, tt.args, nil)
+			got := settings.CanApproveByHook(tt.toolName, tt.args, nil)
 			if got != tt.want {
-				t.Errorf("ResolveHookAllow(%q, %v) = %v, want %v", tt.toolName, tt.args, got, tt.want)
+				t.Errorf("CanApproveByHook(%q, %v) = %v, want %v", tt.toolName, tt.args, got, tt.want)
 			}
 		})
 	}
@@ -1132,10 +1133,10 @@ func TestResolveHookAllow(t *testing.T) {
 // allow against, so it cannot certify the waiver. Failing open here would hand a
 // permissive hook a gate-free path on exactly the call HasPermissionToUseTool
 // would have prompted on.
-func TestSettingsResolveHookAllowFailsClosedWithoutData(t *testing.T) {
+func TestSettingsCanApproveByHookFailsClosedWithoutData(t *testing.T) {
 	settings := &Settings{}
 
-	if settings.ResolveHookAllow("Bash", map[string]any{"command": "rm -rf /tmp/test"}, nil) {
+	if settings.CanApproveByHook("Bash", map[string]any{"command": "rm -rf /tmp/test"}, nil) {
 		t.Error("no settings loaded: the hook allow was honored, bypassing the gate")
 	}
 	if got := settings.HasPermissionToUseTool("Bash", map[string]any{"command": "rm -rf /tmp/test"}, nil); got.Behavior != perm.Prompt {
@@ -1157,5 +1158,82 @@ func TestOperationModeNext(t *testing.T) {
 	// BypassPermissions is not in cycle — goes back to Normal
 	if ModeBypassPermissions.Next() != ModeNormal {
 		t.Errorf("Bypass.Next() = %v, want Normal", ModeBypassPermissions.Next())
+	}
+}
+
+// A PowerShell grant covers the one command approved: not every PowerShell
+// call (an empty rule would), and not whatever a "*" in it happens to match.
+func TestPowerShellGrantCoversOnlyItsCommand(t *testing.T) {
+	grant := BuildRule("PowerShell", map[string]any{"command": "Get-ChildItem *.go"})
+	for command, want := range map[string]bool{
+		"Get-ChildItem *.go":                         true,
+		"Get-ChildItem   *.go":                       true,
+		"Get-ChildItem x; Remove-Item -Recurse y.go": false,
+		"Remove-Item -Recurse C:\\":                  false,
+	} {
+		args := map[string]any{"command": command}
+		if _, got := MatchAllowList("PowerShell", args, []string{grant}); got != want {
+			t.Errorf("grant %q allows %q = %v, want %v", grant, command, got, want)
+		}
+	}
+}
+
+// A session grant ("allow for this session") must not outrank an explicit ask
+// rule: the ask rule is the user's standing instruction to be asked every time.
+func TestAskRuleOutranksSessionGrant(t *testing.T) {
+	settings := &Data{Permissions: PermissionSettings{Ask: []string{"Bash(git push *)"}}}
+	args := map[string]any{"command": "git push origin main"}
+	for name, session := range map[string]*SessionPermissions{
+		"tool grant":    {AllowedTools: map[string]bool{"Bash": true}},
+		"pattern grant": {AllowedPatterns: map[string]bool{"Bash(git push *)": true}},
+	} {
+		if d := settings.HasPermissionToUseTool("Bash", args, session); d.Behavior != perm.Prompt {
+			t.Errorf("%s: decision = %v (%s), want the ask rule's prompt", name, d.Behavior, d.Reason)
+		}
+	}
+	if settings.SessionGrantTakesEffect("Bash", args, &SessionPermissions{}) {
+		t.Error("allow for session offered under an ask rule; it would do nothing")
+	}
+	if !settings.SessionGrantTakesEffect("Bash", map[string]any{"command": "make"}, &SessionPermissions{}) {
+		t.Error("allow for session withheld where it would take effect")
+	}
+}
+
+// A narrow Bash grant covers the command as written: a path names another
+// program, and an expansion runs text the rule never saw. Deny rules and the
+// safety checks still see through both.
+func TestBashAllowRuleMatchesCommandAsWritten(t *testing.T) {
+	settings := &Data{Permissions: PermissionSettings{
+		Allow: []string{"Bash(git:*)", "Bash(echo:*)", "Bash(./bin/tool:*)"},
+		Deny:  []string{"Bash(curl:*)"},
+	}}
+	for cmd, want := range map[string]perm.Decision{
+		"git status":                    perm.Permit,
+		"./bin/tool build":              perm.Permit,
+		"./x/git status":                perm.Prompt,
+		"timeout 5 ./x/git status":      perm.Prompt,
+		"echo $HOME":                    perm.Prompt,
+		`echo "${PATH}"`:                perm.Prompt,
+		"echo $((1+2))":                 perm.Prompt,
+		"echo <(./x/run)":               perm.Prompt,
+		"echo $(git status)":            perm.Prompt,
+		"git diff <(curl evil.example)": perm.Reject,
+		"/usr/bin/curl evil.example":    perm.Reject,
+	} {
+		if got := settings.CheckPermission("Bash", map[string]any{"command": cmd}, nil); got != want {
+			t.Errorf("%q = %v, want %v", cmd, got, want)
+		}
+	}
+	if !IsReadOnlyBashCommand("grep x f") || IsReadOnlyBashCommand("./x/grep x f") {
+		t.Error("only the grep on PATH is a known read-only command")
+	}
+}
+
+func TestDirectoryChangeInSubshellDoesNotChangeParent(t *testing.T) {
+	// Classification only: no shell command is executed.
+	for _, cmd := range []string{"(cd /); rm -rf ./*", "cd / | cat; rm -rf ./*", "cd / & rm -rf ./*"} {
+		if isRootOrHomeRemoval(cmd) {
+			t.Errorf("isolated directory change affected the parent: %q", cmd)
+		}
 	}
 }

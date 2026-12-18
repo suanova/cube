@@ -5,13 +5,9 @@ import (
 	"time"
 )
 
-func TestGetDefaultProviderReturnsExa(t *testing.T) {
-	provider := GetDefaultProvider()
-	if provider.Name() != ProviderExa {
-		t.Fatalf("expected default provider %q, got %q", ProviderExa, provider.Name())
-	}
-	if !provider.IsAvailable() {
-		t.Fatal("expected default provider to be available")
+func TestCreateProviderDefaultsToExa(t *testing.T) {
+	if _, ok := CreateProvider("unknown").(*ExaProvider); !ok {
+		t.Fatal("expected unknown provider name to fall back to Exa")
 	}
 }
 
@@ -61,5 +57,21 @@ func TestSearchOptionHelpers(t *testing.T) {
 	}
 	if got := truncateSnippet("abcdefghij", 5); got != "abcde..." {
 		t.Fatalf("expected truncated snippet, got %q", got)
+	}
+}
+
+func TestCreateProviderKeenable(t *testing.T) {
+	t.Setenv(keenableEnvKey, "")
+	p, ok := CreateProvider(ProviderKeenable).(*KeenableProvider)
+	if !ok {
+		t.Fatal("expected keenable provider")
+	}
+	if p.endpoint() != keenablePublicEndpoint {
+		t.Fatalf("expected keyless endpoint when no key is set, got %s", p.endpoint())
+	}
+	t.Setenv(keenableEnvKey, "keen_test")
+	p = CreateProvider(ProviderKeenable).(*KeenableProvider)
+	if p.endpoint() != keenableEndpoint {
+		t.Fatalf("expected keyed endpoint when a key is set, got %s", p.endpoint())
 	}
 }

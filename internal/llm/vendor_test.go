@@ -1,0 +1,821 @@
+package llm
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/genai-io/sdk-go/pkg/ai"
+	"github.com/genai-io/sdk-go/pkg/ai/catalog"
+	"github.com/genai-io/sdk-go/pkg/ai/endpoint"
+
+	"github.com/genai-io/san/internal/core"
+)
+
+// The tests drive the adapter the way San does — a CompletionOptions in,
+// StreamChunks out — against a stub endpoint. What they assert on is the two
+// things a translation layer can get wrong: the body that reached the wire,
+// and the value that came back.
+
+// stubServer is a stub server that records the last request it was given and
+// replays a scripted server-sent-event stream.
+type stubServer struct {
+	server  *httptest.Server
+	body    map[string]any
+	headers http.Header
+	status  int
+	error   string
+}
+
+func serve(t *testing.T, events ...[2]string) *stubServer {
+	t.Helper()
+	return serveWithModels(t, "", events...)
+}
+
+func serveWithModels(t *testing.T, models string, events ...[2]string) *stubServer {
+	t.Helper()
+	e := &stubServer{}
+	e.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if models != "" && r.Method == http.MethodGet && r.URL.Path == "/models" {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, models)
+			return
+		}
+		raw, _ := io.ReadAll(r.Body)
+		e.headers = r.Header.Clone()
+		e.body = map[string]any{}
+		_ = json.Unmarshal(raw, &e.body)
+
+		if e.status != 0 {
+			w.Header().Set("Content-Type", "application/json")
+			if e.status == http.StatusTooManyRequests {
+				w.Header().Set("Retry-After", "7")
+			}
+			w.WriteHeader(e.status)
+			fmt.Fprint(w, e.error)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range events {
+			fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event[0], event[1])
+		}
+	}))
+	t.Cleanup(e.server.Close)
+	return e
+}
+
+// claude builds an adapter pointed at the stub, speaking Anthropic Messages —
+// the protocol that carries every content kind San uses.
+func claude(t *testing.T, e *stubServer) *vendorProvider {
+	t.Helper()
+	vendor, ok := catalog.Find("anthropic")
+	if !ok {
+		t.Fatal("the catalog has no anthropic vendor")
+	}
+	return newVendorProvider("anthropic:api_key", vendor,
+		endpoint.Config{APIKey: "test-key", BaseURL: e.server.URL})
+}
+
+func TestBoundedCodexCompletionSkipsColdListing(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/responses" {
+			t.Errorf("bounded Codex call used %s %s, want POST /responses", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"model\":\"gpt-6.2-sol\",\"status\":\"completed\",\"output\":[]}}\n\n")
+	}))
+	defer server.Close()
+	vendor, ok := catalog.Find(codexVendor)
+	if !ok {
+		t.Fatal("Codex vendor missing from the catalog")
+	}
+	provider := newVendorProvider("openai:subscription", vendor, endpoint.Config{APIKey: "test-key", BaseURL: server.URL})
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	admitted, finished := false, false
+	_, err := Complete(ctx, provider, CompletionOptions{
+		Model: "gpt-6.2-sol", Messages: []core.Message{core.UserMessage("recall", nil)},
+		Admission: func(context.Context, string, ai.Model, *ai.Request) (CompletionFinish, error) {
+			admitted = true
+			return func(context.Context, *ai.Response, error) error { finished = true; return nil }, nil
+		},
+	})
+	if err != nil || !admitted || !finished {
+		t.Fatalf("cold Codex completion: admitted=%t finished=%t err=%v", admitted, finished, err)
+	}
+	if provider.listed || len(provider.clients) != 0 {
+		t.Fatal("an unrefreshed template must not prevent later model discovery")
+	}
+}
+
+func TestCompleteCancelsColdModelListing(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected model request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		cancel()
+		<-r.Context().Done()
+	}))
+	defer server.Close()
+	provider := claude(t, &stubServer{server: server})
+	_, err := Complete(ctx, provider, CompletionOptions{Model: "claude-sonnet-4", Messages: []core.Message{core.UserMessage("recall", nil)}})
+	if err != context.Canceled {
+		t.Fatalf("expected canceled model discovery, got %v", err)
+	}
+}
+
+// collect drains a turn the way the agent loop now does: over the SDK's own
+// stream, since the chunk bridge San used to keep in between is gone.
+func collect(t *testing.T, p *vendorProvider, opts CompletionOptions) (text, thinking string, resp *CompletionResponse, err error) {
+	t.Helper()
+	for chunk := range legacyStream(context.Background(), p, opts) {
+		switch chunk.Type {
+		case ChunkTypeText:
+			text += chunk.Text
+		case ChunkTypeThinking:
+			thinking += chunk.Text
+		case ChunkTypeDone:
+			resp = chunk.Response
+		case ChunkTypeError:
+			err = chunk.Error
+		}
+	}
+	return text, thinking, resp, err
+}
+
+// legacyStream reproduces, for tests only, the chunk stream San used to keep
+// between the SDK and its agent loop. Production ranges the SDK's own stream;
+// these tests are about what a vendor sends, not the shape it arrives in.
+//
+// It reaches the endpoint the way production does — the same turn headers, the
+// same call options — so a setting that stops being sent fails a test here
+// rather than going quiet on the wire.
+func legacyStream(ctx context.Context, p Provider, opts CompletionOptions) <-chan StreamChunk {
+	ch := make(chan StreamChunk)
+	go func() {
+		defer close(ch)
+		client, err := p.Client(opts.Model, TurnHeaders(p, opts.Messages))
+		if err != nil {
+			ch <- StreamChunk{Type: ChunkTypeError, Error: err}
+			return
+		}
+		callOpts := []ai.Option{ai.WithSystem(opts.SystemPrompt)}
+		if len(opts.Tools) > 0 {
+			callOpts = append(callOpts, ai.WithTools(opts.Tools...))
+		}
+		callOpts = append(callOpts, callOptions(opts.MaxTokens, opts.ThinkingEffort, opts.Temperature)...)
+		for event, err := range client.Stream(ctx, opts.Messages, callOpts...) {
+			if err != nil {
+				ch <- StreamChunk{Type: ChunkTypeError, Error: err}
+				return
+			}
+			switch {
+			case event.Type == ai.EventBlockDelta && event.Block.Type == ai.BlockText:
+				ch <- StreamChunk{Type: ChunkTypeText, Text: event.Block.Text}
+			case event.Type == ai.EventBlockDelta && event.Block.Type == ai.BlockThinking:
+				ch <- StreamChunk{Type: ChunkTypeThinking, Text: event.Block.Text}
+			case event.Type == ai.EventDone:
+				ch <- StreamChunk{Type: ChunkTypeDone, Response: event.Response}
+			}
+		}
+	}()
+	return ch
+}
+
+func TestStreamCarriesEveryContentKind(t *testing.T) {
+	e := serve(t,
+		[2]string{"message_start", `{"type":"message_start","message":{"id":"m1","model":"claude-opus-5",` +
+			`"usage":{"input_tokens":11,"cache_creation_input_tokens":3,"cache_read_input_tokens":5}}}`},
+		[2]string{"content_block_start", `{"type":"content_block_start","index":0,` +
+			`"content_block":{"type":"thinking","thinking":""}}`},
+		[2]string{"content_block_delta", `{"type":"content_block_delta","index":0,` +
+			`"delta":{"type":"thinking_delta","thinking":"weighing it"}}`},
+		[2]string{"content_block_delta", `{"type":"content_block_delta","index":0,` +
+			`"delta":{"type":"signature_delta","signature":"sig-1"}}`},
+		[2]string{"content_block_stop", `{"type":"content_block_stop","index":0}`},
+		[2]string{"content_block_start", `{"type":"content_block_start","index":1,` +
+			`"content_block":{"type":"text","text":""}}`},
+		[2]string{"content_block_delta", `{"type":"content_block_delta","index":1,` +
+			`"delta":{"type":"text_delta","text":"reading it now"}}`},
+		[2]string{"content_block_stop", `{"type":"content_block_stop","index":1}`},
+		[2]string{"content_block_start", `{"type":"content_block_start","index":2,` +
+			`"content_block":{"type":"tool_use","id":"call_1","name":"Read","input":{}}}`},
+		[2]string{"content_block_delta", `{"type":"content_block_delta","index":2,` +
+			`"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"main.go\"}"}}`},
+		[2]string{"content_block_stop", `{"type":"content_block_stop","index":2}`},
+		[2]string{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":9}}`},
+	)
+
+	text, thinking, resp, err := collect(t, claude(t, e), CompletionOptions{
+		Model:        "claude-opus-5",
+		SystemPrompt: "be brief",
+		Messages:     []core.Message{core.UserMessage("read main.go", nil)},
+		Tools:        []ToolSchema{{Name: "Read", Description: "Read a file", Definition: map[string]any{"type": "object"}}},
+		MaxTokens:    2048,
+	})
+	if err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+
+	if text != "reading it now" {
+		t.Errorf("streamed text = %q", text)
+	}
+	if thinking != "weighing it" {
+		t.Errorf("streamed thinking = %q", thinking)
+	}
+	if resp == nil {
+		t.Fatal("no final response")
+	}
+	if resp.Content.Text() != "reading it now" || resp.Content.Thinking() != "weighing it" {
+		t.Errorf("response = %+v", resp)
+	}
+	if resp.Content.ThinkingSignature() != "sig-1" {
+		t.Errorf("ThinkingSignature = %q, want the token that replays the block", resp.Content.ThinkingSignature())
+	}
+	if resp.StopReason != ai.StopToolUse {
+		t.Errorf("StopReason = %q", resp.StopReason)
+	}
+	if len(resp.Content.ToolCalls()) != 1 || resp.Content.ToolCalls()[0].Name != "Read" ||
+		resp.Content.ToolCalls()[0].Input != `{"path":"main.go"}` {
+		t.Errorf("ToolCalls = %+v", resp.Content.ToolCalls())
+	}
+	want := Usage{Input: 11, Output: 9, CacheWrite: 3, CacheRead: 5}
+	if resp.Usage != want {
+		t.Errorf("Usage = %+v, want %+v", resp.Usage, want)
+	}
+
+	// The request carried what San asked for.
+	if e.body["system"] == nil {
+		t.Error("the system prompt did not reach the wire")
+	}
+	if tools, _ := e.body["tools"].([]any); len(tools) != 1 {
+		t.Errorf("tools on the wire = %v", e.body["tools"])
+	}
+	if e.body["max_tokens"] != float64(2048) {
+		t.Errorf("max_tokens = %v", e.body["max_tokens"])
+	}
+}
+
+func TestAssistantTurnReplaysInOrder(t *testing.T) {
+	e := serve(t,
+		[2]string{"message_start", `{"type":"message_start","message":{"id":"m2","model":"claude-opus-5","usage":{"input_tokens":4}}}`},
+		[2]string{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`},
+	)
+
+	replay, _ := core.ChatMessage{
+		Role:              core.ChatAssistant,
+		Content:           "reading it",
+		Thinking:          "weighing it",
+		ThinkingSignature: "sig-1",
+		ToolCalls:         []core.ToolCall{{ID: "call_1", Name: "Read", Input: `{"path":"main.go"}`}},
+	}.ToMessage()
+	history := []core.Message{
+		core.UserMessage("read main.go", nil),
+		replay,
+		core.ToolResultMessage(core.ToolResult{ToolCallID: "call_1", ToolName: "Read", Content: ai.TextContent("package main")}),
+	}
+	if _, _, _, err := collect(t, claude(t, e), CompletionOptions{
+		Model: "claude-opus-5", Messages: history,
+	}); err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+
+	messages, _ := e.body["messages"].([]any)
+	if len(messages) != 3 {
+		t.Fatalf("messages on the wire = %d, want the whole history", len(messages))
+	}
+	assistant, _ := messages[1].(map[string]any)
+	blocks, _ := assistant["content"].([]any)
+	var kinds []string
+	for _, block := range blocks {
+		b, _ := block.(map[string]any)
+		kinds = append(kinds, fmt.Sprint(b["type"]))
+	}
+	// Anthropic rejects a turn whose thinking does not lead, and a tool call
+	// with no answer.
+	if strings.Join(kinds, ",") != "thinking,text,tool_use" {
+		t.Errorf("assistant blocks = %v, want thinking first and the call last", kinds)
+	}
+	result, _ := messages[2].(map[string]any)
+	resultBlocks, _ := result["content"].([]any)
+	if len(resultBlocks) != 1 {
+		t.Fatalf("tool result blocks = %v", resultBlocks)
+	}
+	if got, _ := resultBlocks[0].(map[string]any); fmt.Sprint(got["tool_use_id"]) != "call_1" {
+		t.Errorf("tool result = %v, want it paired with call_1", got)
+	}
+}
+
+func TestUnansweredToolCallIsRepaired(t *testing.T) {
+	e := serve(t,
+		[2]string{"message_start", `{"type":"message_start","message":{"id":"m3","model":"claude-opus-5","usage":{"input_tokens":4}}}`},
+		[2]string{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`},
+	)
+
+	// A turn interrupted between the call and its result: every protocol
+	// rejects the history as it stands.
+	history := []core.Message{
+		core.UserMessage("read main.go", nil),
+		core.AssistantMessage("reading it", "", []core.ToolCall{{ID: "call_1", Name: "Read", Input: "{}"}}),
+	}
+	if _, _, _, err := collect(t, claude(t, e), CompletionOptions{
+		Model: "claude-opus-5", Messages: history,
+	}); err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+
+	if strings.Contains(fmt.Sprint(e.body["messages"]), "tool_use") {
+		t.Errorf("an unanswered call reached the wire: %v", e.body["messages"])
+	}
+}
+
+func TestRateLimitIsRetryableWithTheProvidersHint(t *testing.T) {
+	e := serve(t)
+	e.status = http.StatusTooManyRequests
+	e.error = `{"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`
+
+	_, _, _, err := collect(t, claude(t, e), CompletionOptions{
+		Model: "claude-opus-5", Messages: []core.Message{core.UserMessage("hi", nil)},
+	})
+	// Asked of pkg/ai now. San used to re-tag this into its own vocabulary,
+	// and the partition it produced was this one exactly.
+	if !ai.IsRetryable(err) {
+		t.Fatalf("a 429 was not retryable: %v", err)
+	}
+	if got := ai.RetryAfter(err); got != 7*time.Second {
+		t.Errorf("RetryAfter = %v, want the provider's own hint", got)
+	}
+}
+
+func TestOverflowedPromptAsksForCompaction(t *testing.T) {
+	e := serve(t)
+	e.status = http.StatusBadRequest
+	e.error = `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 300000 tokens > 200000 maximum"}}`
+
+	_, _, _, err := collect(t, claude(t, e), CompletionOptions{
+		Model: "claude-opus-5", Messages: []core.Message{core.UserMessage("hi", nil)},
+	})
+	if !ai.IsContextExceeded(err) {
+		t.Fatalf("an overflowed prompt was not marked for compaction: %v", err)
+	}
+	if ai.IsRetryable(err) {
+		t.Error("an overflowed prompt was marked retryable; replaying it cannot help")
+	}
+}
+
+func TestModelInfoCarriesLimitsAndReasoning(t *testing.T) {
+	e := serve(t)
+	// The listing endpoint is not what this stub serves, so San's data is
+	// what answers — the fallback for a vendor whose models it already knows.
+	models, err := claude(t, e).ListModels(context.Background())
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+
+	var opus ModelInfo
+	for _, m := range models {
+		if m.ID == "claude-opus-5" {
+			opus = m
+		}
+		if m.ID == "claude-opus-4-1-20250805" {
+			t.Error("a retired model reached the picker")
+		}
+	}
+	if opus.ID == "" {
+		t.Fatalf("claude-opus-5 is missing from %d models", len(models))
+	}
+	if opus.ContextWindow == 0 || opus.MaxOutput == 0 {
+		t.Errorf("model limits = %d/%d, want the data's figures", opus.ContextWindow, opus.MaxOutput)
+	}
+	if opus.Reasoning == nil || len(opus.Reasoning.SupportedEfforts) == 0 {
+		t.Fatalf("Reasoning = %+v, want the model's ladder", opus.Reasoning)
+	}
+	if opus.Reasoning.DefaultEffort == "" {
+		t.Error("the ladder states no default rung")
+	}
+}
+
+func TestThinkingEffortReachesTheWire(t *testing.T) {
+	e := serve(t,
+		[2]string{"message_start", `{"type":"message_start","message":{"id":"m4","model":"claude-opus-5","usage":{"input_tokens":4}}}`},
+		[2]string{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`},
+	)
+
+	p := claude(t, e)
+	efforts := p.ThinkingEfforts("claude-opus-5")
+	if len(efforts) == 0 {
+		t.Fatal("claude-opus-5 advertises no reasoning rungs")
+	}
+	top := efforts[len(efforts)-1]
+
+	if _, _, _, err := collect(t, p, CompletionOptions{
+		Model:          "claude-opus-5",
+		Messages:       []core.Message{core.UserMessage("hi", nil)},
+		ThinkingEffort: top,
+	}); err != nil {
+		t.Fatalf("stream: %v", err)
+	}
+	if !strings.Contains(fmt.Sprint(e.body), top) {
+		t.Errorf("effort %q did not reach the wire: %v", top, e.body)
+	}
+}
+
+func TestCopilotOptsIntoVisionOnlyWhenSendingImages(t *testing.T) {
+	headers := turnHeadersFor(copilotVendor)
+	if headers == nil {
+		t.Fatal("Copilot states no turn-dependent headers")
+	}
+
+	opening := headers([]core.Message{core.UserMessage("hi", nil)})
+	if opening["X-Initiator"] != "user" {
+		t.Errorf("X-Initiator on the opening turn = %q", opening["X-Initiator"])
+	}
+	if _, ok := opening["Copilot-Vision-Request"]; ok {
+		t.Error("a text-only turn asked for vision")
+	}
+
+	followUp := headers([]core.Message{
+		core.UserMessage("look", []core.Attachment{{Image: ai.Image{MediaType: "image/png", Data: "x"}}}),
+		core.AssistantMessage("looking", "", nil),
+	})
+	if followUp["X-Initiator"] != "agent" {
+		t.Errorf("X-Initiator once the loop is driving = %q", followUp["X-Initiator"])
+	}
+	if followUp["Copilot-Vision-Request"] != "true" {
+		t.Error("a turn carrying an image did not opt into vision")
+	}
+}
+
+func TestEveryRegisteredVendorResolves(t *testing.T) {
+	for _, e := range vendorEntries {
+		if e.vendorID == "" {
+			continue // the user-defined endpoint has no catalog row
+		}
+		vendor, ok := catalog.Find(e.vendorID)
+		if !ok {
+			t.Errorf("%s: no catalog vendor %q", providerName(e.meta), e.vendorID)
+			continue
+		}
+		if _, registered := driverFor(vendor.API); !registered {
+			t.Errorf("%s: no driver linked in for %q", providerName(e.meta), vendor.API)
+		}
+		if _, shown := vendorDisplays[e.meta.Provider]; !shown {
+			t.Errorf("%s: no display row", providerName(e.meta))
+		}
+	}
+}
+
+// driverFor reports whether a protocol has a driver in this binary.
+func driverFor(api ai.API) (ai.API, bool) {
+	for _, registered := range ai.RegisteredAPIs() {
+		if registered == api {
+			return api, true
+		}
+	}
+	return "", false
+}
+
+// listing serves an OpenAI-compatible model list and nothing else.
+func listing(t *testing.T, body string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, body)
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func TestAListedModelKeepsWhatItsVendorKnows(t *testing.T) {
+	// What most OpenAI-compatible endpoints publish: an ID, and nothing that
+	// would let a caller size the context window.
+	server := listing(t, `{"object":"list","data":[{"id":"glm-4.7","object":"model"},{"id":"glm-9-imaginary","object":"model"}]}`)
+
+	vendor, ok := catalog.Find("bigmodel")
+	if !ok {
+		t.Fatal("the catalog has no bigmodel vendor")
+	}
+	p := newVendorProvider("bigmodel:api_key", vendor, endpoint.Config{APIKey: "k", BaseURL: server.URL})
+
+	models, err := p.ListModels(context.Background())
+	if err != nil {
+		t.Fatalf("ListModels: %v", err)
+	}
+	byID := map[string]ModelInfo{}
+	for _, m := range models {
+		byID[m.ID] = m
+	}
+
+	// One the data lists: its window comes from there.
+	listed, present := byID["glm-4.7"]
+	if !present {
+		t.Fatalf("glm-4.7 is missing from %+v", models)
+	}
+	if listed.ContextWindow == 0 {
+		t.Error("a listed model reached the picker with no window; the context " +
+			"percentage and auto-compaction both go quiet when that happens")
+	}
+	if listed.Reasoning == nil {
+		t.Error("a listed model reached the picker with no reasoning ladder")
+	}
+
+	// One it does not: nothing sizes it, and nothing guesses.
+	unlisted, present := byID["glm-9-imaginary"]
+	if !present {
+		t.Fatalf("an unlisted model was dropped from the listing: %+v", models)
+	}
+	if unlisted.ContextWindow != 0 {
+		t.Errorf("glm-9-imaginary window = %d; nothing states it, and a guess "+
+			"is worse than nothing", unlisted.ContextWindow)
+	}
+}
+
+func TestModelStudioAnswersOneModelAtATime(t *testing.T) {
+	var path string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"id":"qwen3.8-max","extra_info":{"default_envs":{"max_input_tokens":129024,"max_output_tokens":8192}}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	vendor, ok := catalog.Find("alibaba")
+	if !ok {
+		t.Fatal("the catalog has no alibaba vendor")
+	}
+	p := newVendorProvider("alibaba:api_key", vendor, endpoint.Config{APIKey: "k", BaseURL: server.URL})
+
+	in, out, err := p.FetchModelLimits(context.Background(), "qwen3.8-max")
+	if err != nil {
+		t.Fatalf("FetchModelLimits: %v", err)
+	}
+	if in != 129024 || out != 8192 {
+		t.Errorf("limits = %d/%d, want the figures the endpoint reported", in, out)
+	}
+	if !strings.HasSuffix(path, "/models/qwen3.8-max") {
+		t.Errorf("asked %q, want the per-model detail path", path)
+	}
+
+	// Every other vendor has nothing to ask, and says so without a round trip.
+	deepseek, _ := catalog.Find("deepseek")
+	other := newVendorProvider("deepseek:api_key", deepseek, endpoint.Config{APIKey: "k", BaseURL: server.URL})
+	if in, out, err := other.FetchModelLimits(context.Background(), "deepseek-v4-pro"); err != nil || in != 0 || out != 0 {
+		t.Errorf("limits = %d/%d, err = %v; want 0/0 and no error", in, out, err)
+	}
+}
+
+// A listed model with no stated limits, on a vendor with no per-model lookup,
+// is a settled answer. An error from FetchModelLimits read as transient, so
+// every inference re-resolved the catalog and rewrote the model cache.
+func TestUnstatedLimitsSettleOnAVendorWithoutDetailLookup(t *testing.T) {
+	server := listing(t, `{"object":"list","data":[{"id":"glm-9-imaginary","object":"model"}]}`)
+	vendor, _ := catalog.Find("bigmodel")
+	p := newVendorProvider("bigmodel:api_key", vendor, endpoint.Config{APIKey: "k", BaseURL: server.URL})
+	l := &Client{provider: p, model: "glm-9-imaginary"}
+
+	l.effectiveMaxTokens()
+	if !l.limits.answered {
+		t.Error("limits not settled; every inference asks again")
+	}
+}
+
+// Every model San offers in a picker from its own data must state a context
+// window.
+//
+// A zero window is not a cosmetic gap. It is what "cannot size this
+// conversation" means: the context percentage cannot render and auto-compaction
+// cannot fire, both silently.
+func TestEveryModelInTheDataStatesItsWindow(t *testing.T) {
+	for _, e := range vendorEntries {
+		if e.vendorID == "" {
+			continue // the user-defined endpoint ships no models
+		}
+		vendor, ok := catalog.Find(e.vendorID)
+		if !ok {
+			t.Errorf("%s: no catalog vendor %q", providerName(e.meta), e.vendorID)
+			continue
+		}
+		for _, m := range newVendorModels(vendor).list() {
+			if m.Stage.Available() && m.ContextWindow == 0 {
+				t.Errorf("%s: model %q states no context window", e.vendorID, m.ID)
+			}
+		}
+	}
+}
+
+// A vendor's transient failure has to reach the agent loop as one. The SDK
+// classifies it from the provider's typed error and the loop reads that
+// classification directly — there is no San vocabulary in between any more.
+// Assert the whole path anyway, because a break anywhere in it turns a
+// retryable overload into a failed turn.
+func TestAnOverloadedEndpointReachesTheLoopAsRetryable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		fmt.Fprint(w, `{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}`)
+	}))
+	t.Cleanup(server.Close)
+
+	vendor, ok := catalog.Find("anthropic")
+	if !ok {
+		t.Fatal("the catalog has no anthropic vendor")
+	}
+	p := newVendorProvider("anthropic:api_key", vendor, endpoint.Config{APIKey: "k", BaseURL: server.URL})
+
+	var streamErr error
+	for chunk := range legacyStream(context.Background(), p, CompletionOptions{
+		Model:    "claude-opus-5",
+		Messages: []core.Message{core.UserMessage("hi", nil)},
+	}) {
+		if chunk.Type == ChunkTypeError {
+			streamErr = chunk.Error
+		}
+	}
+	if streamErr == nil {
+		t.Fatal("an overloaded endpoint produced no error")
+	}
+
+	if !ai.IsRetryable(streamErr) {
+		t.Errorf("an overloaded endpoint was not retryable: %T", streamErr)
+	}
+	if !strings.Contains(streamErr.Error(), "overloaded") {
+		t.Errorf("the provider's own message was lost: %v", streamErr)
+	}
+}
+
+// The picker's labels are only as good as the facts behind them, and every one
+// of these was blank before: nothing populated a model's stage or its
+// modalities. Assert the projection, not the wording — the wording is the
+// picker's (see modelLabels).
+func TestToModelInfoCarriesTheCatalogsFacts(t *testing.T) {
+	tests := []struct {
+		name  string
+		model ai.Model
+		want  ModelInfo
+	}{
+		{
+			name:  "a plain model states nothing extra",
+			model: ai.Model{ID: "plain", Input: []ai.Modality{ai.ModalityImage}},
+			want:  ModelInfo{ID: "plain", Name: "plain", DisplayName: "plain"},
+		},
+		{
+			name:  "a text-only model is flagged; taking images is the norm",
+			model: ai.Model{ID: "chat", Input: []ai.Modality{ai.ModalityText}},
+			want:  ModelInfo{ID: "chat", Name: "chat", DisplayName: "chat", TextOnly: true},
+		},
+		{
+			name:  "a model that takes images says nothing",
+			model: ai.Model{ID: "opus", Input: []ai.Modality{ai.ModalityText, ai.ModalityImage}},
+			want:  ModelInfo{ID: "opus", Name: "opus", DisplayName: "opus"},
+		},
+		{
+			name:  "a preview model says so",
+			model: ai.Model{ID: "prev", Stage: ai.StagePreview, Input: []ai.Modality{ai.ModalityImage}},
+			want:  ModelInfo{ID: "prev", Name: "prev", DisplayName: "prev", Lifecycle: ModelPreview},
+		},
+		{
+			name: "a deprecation carries its replacement",
+			model: ai.Model{ID: "old", Stage: ai.StageDeprecated, Replacement: "claude-opus-5",
+				Input: []ai.Modality{ai.ModalityImage}},
+			want: ModelInfo{
+				ID: "old", Name: "old", DisplayName: "old",
+				Lifecycle: ModelDeprecated, Replacement: "claude-opus-5",
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := toModelInfo(tc.model); got != tc.want {
+				t.Errorf("toModelInfo() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUserReminderBlocksOnWire(t *testing.T) {
+	const models = `{"object":"list","data":[
+		{"id":"gpt-5","object":"model","supported_endpoints":["/chat/completions"]},
+		{"id":"gpt-6-luna","object":"model","supported_endpoints":["/responses"]}]}`
+	const original, first, second = "original user input", "\n\nfirst reminder", "\n\nsecond reminder"
+	const imageData = "aW1n"
+
+	for _, tc := range []struct {
+		name, model, field, textType, imageType string
+		events                                  [][2]string
+	}{
+		{"copilot-chat", "gpt-5", "messages", "text", "image_url", [][2]string{
+			{"chunk", `{"id":"m","model":"gpt-5","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`},
+		}},
+		{"copilot-responses", "gpt-6-luna", "input", "input_text", "input_image", [][2]string{
+			{"response.completed", `{"type":"response.completed","response":{"id":"r","model":"gpt-6-luna","status":"completed","output":[]}}`},
+		}},
+		{"anthropic-messages", "claude-opus-5", "messages", "text", "image", [][2]string{
+			{"message_start", `{"type":"message_start","message":{"id":"m","model":"claude-opus-5","usage":{"input_tokens":4}}}`},
+			{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}`},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, shape := range []string{"text-only", "text-and-image"} {
+				t.Run(shape, func(t *testing.T) {
+					e := serveWithModels(t, models, tc.events...)
+					var p *vendorProvider
+					if tc.name == "anthropic-messages" {
+						p = claude(t, e)
+					} else {
+						vendor, ok := catalog.Find(copilotVendor)
+						if !ok {
+							t.Fatal("the catalog has no copilot vendor")
+						}
+						p = newVendorProvider("copilot:subscription", vendor, endpoint.Config{APIKey: "test-key", BaseURL: e.server.URL})
+					}
+
+					content := ai.Content{ai.TextBlock(original)}
+					want := [][2]string{{tc.textType, original}}
+					if shape == "text-and-image" {
+						content = append(content, ai.ImageBlock(ai.Image{MediaType: "image/png", Data: imageData}))
+						want = append(want, [2]string{tc.imageType, ""})
+					}
+					content = append(content, ai.TextBlock(first), ai.TextBlock(second))
+					want = append(want, [2]string{tc.textType, first}, [2]string{tc.textType, second})
+					if _, _, _, err := collect(t, p, CompletionOptions{
+						Model: tc.model, MaxTokens: 32,
+						Messages: []core.Message{{Role: ai.RoleUser, Content: content}},
+					}); err != nil {
+						t.Fatalf("stream: %v", err)
+					}
+
+					messages, ok := e.body[tc.field].([]any)
+					if !ok || len(messages) != 1 {
+						t.Fatalf("want one item in %s, got %#v", tc.field, e.body)
+					}
+					message, ok := messages[0].(map[string]any)
+					if !ok || message["role"] != "user" {
+						t.Fatalf("want a user message, got %#v", messages[0])
+					}
+					parts, ok := message["content"].([]any)
+					if !ok {
+						t.Fatalf("want content blocks, got %#v", message["content"])
+					}
+					var got [][2]string
+					for _, part := range parts {
+						block, ok := part.(map[string]any)
+						if !ok {
+							t.Fatalf("invalid content block: %#v", part)
+						}
+						kind, _ := block["type"].(string)
+						text, _ := block["text"].(string)
+						got = append(got, [2]string{kind, text})
+					}
+					if !slices.Equal(got, want) {
+						t.Errorf("content blocks (type, text) = %q, want %q", got, want)
+					}
+				})
+			}
+		})
+	}
+}
+
+// Copilot lists its newest GPT models as Responses-only. The first request
+// must already know it — no picker visit beforehand — and the reasoning
+// ladder must be the Responses one.
+func TestCopilotResponsesOnlyModelOpensOnResponses(t *testing.T) {
+	server := listing(t, `{"object":"list","data":[
+		{"id":"gpt-6-luna","object":"model","supported_endpoints":["/responses"]},
+		{"id":"claude-sonnet-4.5","object":"model","supported_endpoints":["/chat/completions"]}]}`)
+
+	vendor, ok := catalog.Find(copilotVendor)
+	if !ok {
+		t.Fatal("the catalog has no copilot vendor")
+	}
+	p := newVendorProvider("copilot:subscription", vendor, endpoint.Config{APIKey: "k", BaseURL: server.URL})
+
+	for id, want := range map[string]ai.API{
+		"gpt-6-luna":        ai.APIOpenAIResponses,
+		"claude-sonnet-4.5": ai.APIOpenAIChat,
+	} {
+		client, err := p.Client(id, nil)
+		if err != nil {
+			t.Fatalf("%s: Client: %v", id, err)
+		}
+		if got := client.Model().API; got != want {
+			t.Errorf("%s: API = %s, want %s", id, got, want)
+		}
+	}
+	if len(p.ThinkingEfforts("gpt-6-luna")) == 0 {
+		t.Error("gpt-6-luna offers no reasoning efforts; the ladder was built for Chat")
+	}
+}

@@ -12,45 +12,42 @@ import (
 
 	"go.uber.org/zap"
 
-	"github.com/genai-io/san/internal/atomicfile"
-	"github.com/genai-io/san/internal/confdir"
-	"github.com/genai-io/san/internal/log"
+	"github.com/genai-io/san/internal/infra/atomicfile"
+	"github.com/genai-io/san/internal/infra/confdir"
+	"github.com/genai-io/san/internal/infra/log"
+	"github.com/genai-io/san/internal/infra/shell"
 )
 
 // Loader handles loading and merging settings from multiple sources.
 type Loader struct {
 	userDir      string
 	projectDir   string
-	projectRoot  string
+	cwd          string // target cwd, for local overrides
 	claudeCompat bool
+	// untrusted keeps only the restrictive parts of project settings; see
+	// IsWorkspaceTrusted.
+	untrusted bool
+}
+
+// Scope selects which settings file a single-file read or write targets.
+type Scope string
+
+const (
+	ScopeUser    Scope = "user"    // ~/.san
+	ScopeProject Scope = "project" // <cwd>/.san
+)
+
+// dir is the settings directory for scope.
+func (l *Loader) dir(scope Scope) string {
+	if scope == ScopeUser {
+		return l.userDir
+	}
+	return l.projectDir
 }
 
 // NewLoader creates a loader with default paths (~/.san, .san) and Claude compatibility enabled.
 func NewLoader() *Loader {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		log.Logger().Warn("failed to determine home directory, user-level settings will be unavailable", zap.Error(err))
-	}
-	userDir := ""
-	if homeDir != "" {
-		userDir = confdir.Dir(homeDir)
-	}
-	return &Loader{
-		userDir:      userDir,
-		projectDir:   confdir.Dir("."),
-		projectRoot:  ".",
-		claudeCompat: true,
-	}
-}
-
-// NewLoaderWithOptions creates a loader with custom options.
-func NewLoaderWithOptions(userDir, projectDir string, claudeCompat bool) *Loader {
-	return &Loader{
-		userDir:      userDir,
-		projectDir:   projectDir,
-		projectRoot:  filepath.Dir(projectDir),
-		claudeCompat: claudeCompat,
-	}
+	return NewLoaderForCwd(".")
 }
 
 // NewLoaderForCwd creates a loader rooted at the provided working directory.
@@ -63,21 +60,27 @@ func NewLoaderForCwd(cwd string) *Loader {
 	if homeDir != "" {
 		userDir = confdir.Dir(homeDir)
 	}
+	cwd = absPath(cwd)
+	if real, err := filepath.EvalSymlinks(cwd); err == nil {
+		cwd = real
+	}
+	root := confdir.RepoRoot(cwd)
 	return &Loader{
 		userDir:      userDir,
-		projectDir:   confdir.Dir(cwd),
-		projectRoot:  cwd,
+		projectDir:   confdir.Dir(root),
+		cwd:          absPath(cwd),
 		claudeCompat: true,
+		untrusted:    !IsWorkspaceTrusted(cwd),
 	}
 }
 
 // Load loads and merges settings from all sources in priority order (lowest to highest):
 //  1. ~/.claude/settings.json
-//  2. ~/.cube/settings.json
+//  2. ~/.san/settings.json
 //  3. .claude/settings.json
-//  4. .cube/settings.json
+//  4. .san/settings.json
 //  5. .claude/settings.local.json
-//  6. .cube/settings.local.json
+//  6. .san/settings.local.json
 func (l *Loader) Load() (*Data, error) {
 	homeDir, _ := os.UserHomeDir()
 
@@ -86,26 +89,14 @@ func (l *Loader) Load() (*Data, error) {
 	// to prevent incompatible hooks (e.g., Claude Code's interactive protocol)
 	// from blocking San's own hooks.
 
-	type source struct {
-		path         string
-		claudeCompat bool
-	}
-
-	var sources []source
+	var sources []settingsSource
 	if l.claudeCompat && homeDir != "" {
-		sources = append(sources, source{filepath.Join(homeDir, ".claude", "settings.json"), true})
+		sources = append(sources, settingsSource{path: filepath.Join(homeDir, ".claude", "settings.json"), claudeCompat: true})
 	}
 	if l.userDir != "" {
-		sources = append(sources, source{filepath.Join(l.userDir, "settings.json"), false})
+		sources = append(sources, settingsSource{path: filepath.Join(l.userDir, "settings.json")})
 	}
-	if l.claudeCompat {
-		sources = append(sources, source{filepath.Join(l.projectRoot, ".claude", "settings.json"), true})
-	}
-	sources = append(sources, source{filepath.Join(l.projectDir, "settings.json"), false})
-	if l.claudeCompat {
-		sources = append(sources, source{filepath.Join(l.projectRoot, ".claude", "settings.local.json"), true})
-	}
-	sources = append(sources, source{filepath.Join(l.projectDir, "settings.local.json"), false})
+	sources = append(sources, l.projectSettingsFiles()...)
 
 	// Collect hooks separately: Claude-compat hooks and San-native hooks.
 	// For native hooks, higher-priority sources REPLACE lower-priority sources
@@ -124,6 +115,9 @@ func (l *Loader) Load() (*Data, error) {
 			log.Logger().Warn("failed to parse config file", zap.String("path", src.path), zap.Error(err))
 			continue
 		}
+		if src.project && l.untrusted && !(src.local && UntrackedInRepo(src.path)) {
+			s = Data{Permissions: PermissionSettings{Deny: s.Permissions.Deny, Ask: s.Permissions.Ask}}
+		}
 
 		// Extract hooks before merging — we'll merge hooks manually
 		srcHooks := s.Hooks
@@ -132,7 +126,7 @@ func (l *Loader) Load() (*Data, error) {
 
 		// Accumulate hooks by source type.
 		// Native hooks: higher-priority sources replace lower-priority per event.
-		// This means project .cube/settings.json can set "PermissionRequest": []
+		// This means project .san/settings.json can set "PermissionRequest": []
 		// to disable user-level PermissionRequest hooks.
 		for event, hooks := range srcHooks {
 			if src.claudeCompat {
@@ -167,6 +161,47 @@ func (l *Loader) Load() (*Data, error) {
 	return settings, nil
 }
 
+type settingsSource struct {
+	path         string
+	claudeCompat bool
+	project      bool // from the working directory, not the user's home
+	local        bool // a settings.local.json
+}
+
+// projectSettingsFiles lists the project's settings files, lowest priority
+// first: .claude/settings.json, .san/settings.json and their .local twins.
+func (l *Loader) projectSettingsFiles() []settingsSource {
+	var files []settingsSource
+	for _, local := range []bool{false, true} {
+		name := "settings.json"
+		dir := l.projectDir
+		if local {
+			name = "settings.local.json"
+			dir = confdir.Dir(l.cwd)
+		}
+		if l.claudeCompat {
+			files = append(files, settingsSource{path: filepath.Join(filepath.Dir(dir), ".claude", name), claudeCompat: true, project: true, local: local})
+		}
+		files = append(files, settingsSource{path: filepath.Join(dir, name), project: true, local: local})
+	}
+	// A linked worktree also reads the main checkout's local files, last, since
+	// that is where grants are saved.
+	if shared := confdir.LocalDir(l.cwd); shared != confdir.Dir(absPath(l.cwd)) {
+		if l.claudeCompat {
+			files = append(files, settingsSource{path: filepath.Join(filepath.Dir(shared), ".claude", "settings.local.json"), claudeCompat: true, project: true, local: true})
+		}
+		files = append(files, settingsSource{path: filepath.Join(shared, "settings.local.json"), project: true, local: true})
+	}
+	return files
+}
+
+func absPath(p string) string {
+	if abs, err := filepath.Abs(p); err == nil {
+		return abs
+	}
+	return p
+}
+
 // LoadFile loads settings from a specific file.
 func (l *Loader) LoadFile(path string) (*Data, error) {
 	data, err := os.ReadFile(path)
@@ -180,31 +215,26 @@ func (l *Loader) LoadFile(path string) (*Data, error) {
 	return &s, nil
 }
 
-// SaveToProject saves settings to the project-level settings file, merging with existing.
-func (l *Loader) SaveToProject(settings *Data) error {
-	return l.saveToFile(filepath.Join(l.projectDir, "settings.json"), settings)
-}
-
 // SaveToUser saves settings to the user-level settings file, merging with existing.
 func (l *Loader) SaveToUser(settings *Data) error {
 	return l.saveToFile(filepath.Join(l.userDir, "settings.json"), settings)
 }
 
 func (l *Loader) saveToFile(path string, settings *Data) error {
-	toSave := settings
-	if data, err := os.ReadFile(path); err == nil {
-		existing := NewData()
-		if err := json.Unmarshal(data, existing); err == nil {
-			toSave = mergeSettings(existing, settings)
-		}
-	}
-	return atomicfile.WriteJSON(path, toSave, 0o644)
+	return mutateSettingsPath(path, func(d *Data) { *d = *mergeSettings(d, settings) })
 }
 
 var (
 	loadedSettings   *Data
 	loadedSettingsMu sync.Mutex
 )
+
+// invalidateLoaded drops the cached settings so the next Load reads disk.
+func invalidateLoaded() {
+	loadedSettingsMu.Lock()
+	loadedSettings = nil
+	loadedSettingsMu.Unlock()
+}
 
 // Load loads settings using the default loader (cached after first call).
 func Load() (*Data, error) {
@@ -213,18 +243,6 @@ func Load() (*Data, error) {
 	if loadedSettings != nil {
 		return loadedSettings, nil
 	}
-	s, err := NewLoader().Load()
-	if err != nil {
-		return nil, err
-	}
-	loadedSettings = s
-	return s, nil
-}
-
-// Reload clears the settings cache and reloads from disk.
-func Reload() (*Data, error) {
-	loadedSettingsMu.Lock()
-	defer loadedSettingsMu.Unlock()
 	s, err := NewLoader().Load()
 	if err != nil {
 		return nil, err
@@ -244,71 +262,56 @@ func defaultData() *Data {
 	return NewData()
 }
 
-// UpdateDisabledToolsAt updates disabled tools at user level (true) or project
-// level (false). It replaces the whole disabledTools block rather than routing
-// through the merging save: the caller passes the complete desired map for the
-// level, and merging would OR it with the file's previous keys so a re-enable
-// (a removed key) or a default-disabled tool toggled back off could never
-// persist. Cross-level layering still ORs on Load by design.
-func UpdateDisabledToolsAt(disabledTools map[string]bool, userLevel bool) error {
-	return updateSettingsFile(userLevel, func(d *Data) {
-		d.DisabledTools = disabledTools
-	})
+// updateSettingsFile mutates one settings file rather than merging with it.
+// This lets a scoped update clear existing deny flags; layered reads still
+// accumulate denies across files.
+func updateSettingsFile(scope Scope, mutate func(*Data)) error {
+	loader := NewLoader()
+	path := filepath.Join(loader.dir(scope), "settings.json")
+
+	return mutateSettingsPath(path, mutate)
 }
 
-// updateSettingsFile reads the settings file at the requested level (true =
-// user-wide, false = project-local), lets mutate replace a single block, and
-// writes it back — leaving every other setting in the file untouched. It
-// deliberately does NOT route through SaveToUser/SaveToProject (which merge):
-// those mergers OR the boolean fields, so reusing them would OR the new config
-// with the file's own previous value and a true→false toggle (e.g. disabling an
-// arm from /config) could never be persisted. Replacing the block lets the
-// off-toggle stick. (Cross-level layering still ORs on Load by design —
-// disabling at a lower-priority level cannot override an enable at a
-// higher-priority one.)
-func updateSettingsFile(userLevel bool, mutate func(*Data)) error {
-	loader := NewLoader()
-	path := filepath.Join(loader.projectDir, "settings.json")
-	if userLevel {
-		path = filepath.Join(loader.userDir, "settings.json")
-	}
-
-	existing := NewData()
-	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, existing)
-	}
-	mutate(existing)
-	if err := atomicfile.WriteJSON(path, existing, 0o644); err != nil {
+func mutateSettingsPath(path string, mutate func(*Data)) error {
+	err := atomicfile.WithWriteLock(path, func() error {
+		existing := NewData()
+		if err := atomicfile.ReadJSON(path, existing); err != nil {
+			return err
+		}
+		mutate(existing)
+		return atomicfile.WriteJSON(path, existing, 0o644)
+	})
+	if err != nil {
 		return err
 	}
-
-	loadedSettingsMu.Lock()
-	loadedSettings = nil
-	loadedSettingsMu.Unlock()
+	invalidateLoaded()
 	return nil
 }
 
-// UpdateSelfLearnAt persists the L1 self-learning config at the requested
-// settings level, rewriting only the selfLearn block. Returns Validate's error
-// verbatim if the new config is illegal (§3.1) so the caller can surface it
-// inline before touching disk.
-func UpdateSelfLearnAt(cfg SelfLearnSettings, userLevel bool) error {
+// UpdateAutoSkillAt persists the Auto Skill config at the requested
+// settings level. Returns Validate's error verbatim if the new config is
+// illegal so the caller can surface it inline before touching disk.
+func UpdateAutoSkillAt(cfg AutoSkillSettings, scope Scope) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	return updateSettingsFile(userLevel, func(d *Data) { d.SelfLearn = cfg })
+	return updateSettingsFile(scope, func(d *Data) {
+		d.AutoSkill = cfg
+		enabled := cfg.Skills.Active()
+		d.SkillUpdate = &enabled
+	})
 }
 
 // UpdateAutoPilotAt persists the autopilot config at the requested settings
 // level, rewriting only the autoPilot block.
-func UpdateAutoPilotAt(cfg AutoPilotSettings, userLevel bool) error {
-	return updateSettingsFile(userLevel, func(d *Data) { d.AutoPilot = cfg })
+func UpdateAutoPilotAt(cfg AutoPilotSettings, scope Scope) error {
+	return updateSettingsFile(scope, func(d *Data) { d.AutoPilot = cfg })
 }
 
 // UpdateLastOperationMode persists the user-wide mode restored when a new
 // session starts.
 func UpdateLastOperationMode(mode OperationMode) error {
-	return updateSettingsFile(true, func(d *Data) { d.LastOperationMode = mode.PersistenceName() })
+	return updateSettingsFile(ScopeUser, func(d *Data) { d.LastOperationMode = mode.PersistenceName() })
 }
 
 // AutoPilotPresetDir is the folder where /autopilot Export saves named configs
@@ -330,6 +333,8 @@ func ExportAutoPilot(name string, cfg AutoPilotSettings) (string, error) {
 		return "", err
 	}
 	path := filepath.Join(dir, base+".json")
+	// A preset is a template: where one run stood means nothing to the next.
+	cfg.MissionState = ""
 	if err := atomicfile.WriteJSON(path, cfg, 0o644); err != nil {
 		return "", err
 	}
@@ -392,17 +397,6 @@ func sanitizePresetName(name string) string {
 // default here.
 var defaultDisabledTools = map[string]bool{
 	"Cron": true,
-	// Task tracker: the plan panel and its tools ship off by default. The
-	// workflow guidance lives in the tools' own schemas, so re-enabling them
-	// from the /tool panel brings the guidance back with them.
-	"TaskCreate": true,
-	"TaskGet":    true,
-	"TaskUpdate": true,
-	// Inter-agent messaging: steering a still-running background worker. Never
-	// exercised in practice (subagents run to completion and report back on
-	// their own), so it ships off; the tool's own schema documents it when a
-	// user re-enables it from the /tool panel.
-	"SendMessage": true,
 	// Stopping a background agent is uncommon and destructive. It remains
 	// available through /tool when a user wants the model to manage workers.
 	"AgentStop": true,
@@ -412,16 +406,27 @@ var defaultDisabledTools = map[string]bool{
 // panel uses this to write an explicit enable entry instead of deleting the
 // key (deletion would fall back to the default).
 func IsDefaultDisabledTool(name string) bool {
-	return defaultDisabledTools[name]
+	return defaultDisabledTools[name] || name == secondShellTool()
+}
+
+// secondShellTool names the shell tool offered beside the default one — Bash,
+// on a Windows that has Git Bash — which ships disabled. Empty when there is
+// none.
+func secondShellTool() string {
+	if second, ok := shell.SecondShell(); ok {
+		return second.Kind.ToolName()
+	}
+	return ""
 }
 
 // WithDefaultDisabledTools overlays the factory defaults onto explicit
 // settings entries: an explicit entry (true or false) always wins; absent
 // keys fall back to the default.
 func WithDefaultDisabledTools(explicit map[string]bool) map[string]bool {
-	result := make(map[string]bool, len(explicit)+len(defaultDisabledTools))
-	for name, disabled := range defaultDisabledTools {
-		result[name] = disabled
+	result := make(map[string]bool, len(explicit)+len(defaultDisabledTools)+1)
+	maps.Copy(result, defaultDisabledTools)
+	if second := secondShellTool(); second != "" {
+		result[second] = true
 	}
 	maps.Copy(result, explicit)
 	for name, disabled := range result {
@@ -432,25 +437,10 @@ func WithDefaultDisabledTools(explicit map[string]bool) map[string]bool {
 	return result
 }
 
-// GetDisabledTools returns the merged disabled tools map from loaded settings,
-// with factory defaults applied. Returns a copy so callers cannot mutate the
-// cached settings.
-func GetDisabledTools() map[string]bool {
-	s, err := Load()
-	if err != nil {
-		return WithDefaultDisabledTools(nil)
-	}
-	return WithDefaultDisabledTools(s.DisabledTools)
-}
-
-// GetDisabledToolsAt returns disabled tools from a single settings file (not merged).
-// userLevel=true reads from ~/.cube/settings.json; false reads from .cube/settings.json.
-func GetDisabledToolsAt(userLevel bool) map[string]bool {
+// DisabledToolsAt returns disabled tools from a single settings file (not merged).
+func DisabledToolsAt(scope Scope) map[string]bool {
 	loader := NewLoader()
-	path := filepath.Join(loader.projectDir, "settings.json")
-	if userLevel {
-		path = filepath.Join(loader.userDir, "settings.json")
-	}
+	path := filepath.Join(loader.dir(scope), "settings.json")
 	s, err := loader.LoadFile(path)
 	if err != nil || s.DisabledTools == nil {
 		return make(map[string]bool)
@@ -461,16 +451,12 @@ func GetDisabledToolsAt(userLevel bool) map[string]bool {
 }
 
 // PersonaAt returns the persona pinned in a single settings file (not merged).
-// userLevel=true reads ~/.cube/settings.json; false reads <cwd>/.san/settings.json.
-func PersonaAt(cwd string, userLevel bool) string {
+func PersonaAt(cwd string, scope Scope) string {
 	loader := NewLoader()
 	if cwd != "" {
 		loader = NewLoaderForCwd(cwd)
 	}
-	dir := loader.projectDir
-	if userLevel {
-		dir = loader.userDir
-	}
+	dir := loader.dir(scope)
 	if dir == "" {
 		return ""
 	}
@@ -479,45 +465,6 @@ func PersonaAt(cwd string, userLevel bool) string {
 		return ""
 	}
 	return s.Persona
-}
-
-// AddAllowRuleAt appends a permission allow rule to project settings rooted at
-// the provided cwd.
-func AddAllowRuleAt(toolName string, args map[string]any, cwd string) error {
-	return AddAllowRuleDirectlyAt(BuildRule(toolName, args), cwd)
-}
-
-// AddAllowRuleDirectlyAt appends a pre-built allow rule string to the project
-// settings associated with cwd. When cwd is empty, it uses the process cwd.
-func AddAllowRuleDirectlyAt(rule, cwd string) error {
-	if rule == "" {
-		return nil
-	}
-
-	loader := NewLoader()
-	if cwd != "" {
-		loader = NewLoaderForCwd(cwd)
-	}
-	path := filepath.Join(loader.projectDir, "settings.json")
-
-	// Load existing to check for duplicates
-	existing, _ := loader.LoadFile(path)
-	if existing != nil && slices.Contains(existing.Permissions.Allow, rule) {
-		return nil // already exists
-	}
-
-	settings := &Data{
-		Permissions: PermissionSettings{
-			Allow: []string{rule},
-		},
-	}
-	if err := loader.SaveToProject(settings); err != nil {
-		return err
-	}
-	loadedSettingsMu.Lock()
-	loadedSettings = nil
-	loadedSettingsMu.Unlock()
-	return nil
 }
 
 // LoadTheme returns the configured theme string, or "" if none is set.
@@ -529,74 +476,95 @@ func LoadTheme() string {
 	return s.Theme
 }
 
-// SaveTheme persists the chosen theme to ~/.cube/settings.json.
+// SaveTheme persists the chosen theme to ~/.san/settings.json.
 func SaveTheme(t string) error {
-	if err := NewLoader().SaveToUser(&Data{Theme: t}); err != nil {
-		return err
-	}
-	loadedSettingsMu.Lock()
-	loadedSettings = nil
-	loadedSettingsMu.Unlock()
-	return nil
+	return NewLoader().SaveToUser(&Data{Theme: t})
 }
 
 // SaveContextBar persists the context-usage bar on/off choice to
-// ~/.cube/settings.json. The value is written as an explicit pointer so an
+// ~/.san/settings.json. The value is written as an explicit pointer so an
 // "off" choice overrides any inherited "on" instead of being dropped as a
 // zero value (see Data.ContextBar).
 func SaveContextBar(on bool) error {
-	if err := NewLoader().SaveToUser(&Data{ContextBar: &on}); err != nil {
-		return err
+	return NewLoader().SaveToUser(&Data{ContextBar: &on})
+}
+
+// SaveGitBar persists the optional Git status row to ~/.san/settings.json.
+// An explicit false is retained so switching the bar off survives a reload.
+func SaveGitBar(on bool) error {
+	return NewLoader().SaveToUser(&Data{GitBar: &on})
+}
+
+// SaveThinkingDisplay persists the reasoning-display choice to
+// ~/.san/settings.json, replacing the field. Callers pass one of the
+// ThinkingDisplay* constants; an unrecognized value resolves to the default on
+// read (see ThinkingDisplayMode).
+func SaveThinkingDisplay(mode string) error {
+	return updateSettingsFile(ScopeUser, func(d *Data) { d.ThinkingDisplay = mode })
+}
+
+// SaveBashPreviewLines persists the shell output preview's line count to
+// ~/.san/settings.json, explicitly, so 0 (no preview) survives a reload.
+func SaveBashPreviewLines(n int) error {
+	return updateSettingsFile(ScopeUser, func(d *Data) { d.BashPreviewLines = &n })
+}
+
+// SaveAgentPreviewLines persists the Agent activity preview's line count to
+// ~/.san/settings.json, explicitly, so 0 (no preview) survives a reload.
+func SaveAgentPreviewLines(n int) error {
+	return updateSettingsFile(ScopeUser, func(d *Data) { d.AgentPreviewLines = &n })
+}
+
+// SaveAutoUpdate persists whether background auto-update is on to
+// ~/.san/settings.json, as an explicit value so turning it off sticks.
+func SaveAutoUpdate(on bool) error {
+	return updateSettingsFile(ScopeUser, func(d *Data) { d.AutoUpdate = &on })
+}
+
+// SaveAutoMemory persists the auto-memory switch at scope: ~/.san (every
+// project) or the project's .san (this project, which wins).
+func SaveAutoMemory(cwd string, on bool, scope Scope) error {
+	loader := NewLoaderForCwd(cwd)
+	return mutateSettingsPath(filepath.Join(loader.dir(scope), "settings.json"), func(d *Data) { d.AutoMemory = &on })
+}
+
+// AutoMemoryAt returns the autoMemory value in one settings file; nil when
+// that file leaves it unset.
+func AutoMemoryAt(cwd string, scope Scope) *bool {
+	loader := NewLoaderForCwd(cwd)
+	s, err := loader.LoadFile(filepath.Join(loader.dir(scope), "settings.json"))
+	if err != nil {
+		return nil
 	}
-	loadedSettingsMu.Lock()
-	loadedSettings = nil
-	loadedSettingsMu.Unlock()
-	return nil
+	return s.AutoMemory
 }
 
 // SaveAllowBypass persists whether YOLO mode (bypassPermissions) is reachable
-// to ~/.cube/settings.json. It replaces the field rather than merging it: the
+// to ~/.san/settings.json. It replaces the field rather than merging it: the
 // setting is opt-out, so locking the gate means persisting an explicit false,
 // which is exactly the toggle updateSettingsFile exists to make stick.
 func SaveAllowBypass(on bool) error {
-	return updateSettingsFile(true, func(d *Data) { d.AllowBypass = &on })
+	return updateSettingsFile(ScopeUser, func(d *Data) { d.AllowBypass = &on })
 }
 
-// SavePersonaAt persists the chosen persona name at the given scope: the
-// project file (.san/settings.json under cwd) when userLevel is false, or the
-// user file (~/.cube/settings.json) when true. An empty name clears the field.
+// SavePersonaAt persists the chosen persona name in scope's settings file. An
+// empty name clears the field.
 // It bypasses mergeSettings so an empty value can actually clear it on disk.
 //
 // Scope matters: a project-scoped persona should save project-level so the
 // selection lives with the persona (and doesn't leak to other projects, where
 // it wouldn't resolve); user-scoped personas save user-level to become the
 // default everywhere.
-func SavePersonaAt(cwd, name string, userLevel bool) error {
+func SavePersonaAt(cwd, name string, scope Scope) error {
 	loader := NewLoader()
 	if cwd != "" {
 		loader = NewLoaderForCwd(cwd)
 	}
-	dir := loader.projectDir
-	if userLevel {
-		dir = loader.userDir
-	}
+	dir := loader.dir(scope)
 	if dir == "" {
 		return os.ErrNotExist
 	}
 	path := filepath.Join(dir, "settings.json")
 
-	existing := NewData()
-	if data, err := os.ReadFile(path); err == nil {
-		_ = json.Unmarshal(data, existing)
-	}
-	existing.Persona = name
-
-	if err := atomicfile.WriteJSON(path, existing, 0o644); err != nil {
-		return err
-	}
-
-	loadedSettingsMu.Lock()
-	loadedSettings = nil
-	loadedSettingsMu.Unlock()
-	return nil
+	return mutateSettingsPath(path, func(d *Data) { d.Persona = name })
 }

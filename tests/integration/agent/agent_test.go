@@ -2,6 +2,9 @@ package subagent_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/genai-io/san/internal/app/cli"
 	"github.com/genai-io/san/internal/core"
 	"github.com/genai-io/san/internal/hook"
 	"github.com/genai-io/san/internal/llm"
@@ -17,21 +21,119 @@ import (
 	"github.com/genai-io/san/internal/task"
 	"github.com/genai-io/san/internal/tool"
 	"github.com/genai-io/san/internal/tool/perm"
-	_ "github.com/genai-io/san/internal/tool/registry"
+	_ "github.com/genai-io/san/internal/tool/register"
 	"github.com/genai-io/san/tests/integration/testutil"
+	"github.com/genai-io/sdk-go/pkg/ai"
 )
 
+func TestHeadlessAgentPrintsPartialResultBeforeReturningError(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Chdir(t.TempDir())
+	providerID := llm.ProviderID("headless-test")
+	provider := &testutil.FakeProvider{ErrorAt: 2, ErrorValue: errors.New("invalid API credentials"), Responses: []llm.CompletionResponse{
+		{Content: ai.Content{ai.TextBlock("verified partial finding"), ai.ToolCallBlock(core.ToolCall{ID: "unknown", Name: "UnknownTool", Input: "{}"})}, StopReason: ai.StopToolUse},
+	}}
+	llm.Register(llm.Meta{Provider: providerID, AuthMethod: llm.AuthAPIKey}, func(context.Context) (llm.Provider, error) { return provider, nil })
+	t.Cleanup(func() { llm.Unregister(providerID, llm.AuthAPIKey) })
+	store, err := llm.NewStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetCurrentModel("fake-model", providerID, llm.AuthAPIKey); err != nil {
+		t.Fatal(err)
+	}
+	read, write, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	defer write.Close()
+	stdout := os.Stdout
+	os.Stdout = write
+	t.Cleanup(func() { os.Stdout = stdout })
+	runErr := cli.RunAgent(cli.AgentRunOptions{Prompt: "Investigate"})
+	os.Stdout = stdout
+	_ = write.Close()
+	output, err := io.ReadAll(read)
+	if err != nil || runErr == nil || !strings.Contains(string(output), "verified partial finding") || !strings.Contains(string(output), "success=false") {
+		t.Fatalf("headless failure lost its partial result: output=%q runErr=%v readErr=%v", output, runErr, err)
+	}
+}
+
+func TestAgent_AdapterPreservesFailedTranscript(t *testing.T) {
+	store, parent := integrationSessions(t)
+	executor := newIntegrationExecutor(t, &testutil.FakeProvider{
+		ErrorAt: 1, ErrorValue: errors.New("invalid API credentials"),
+	}, t.TempDir(), "fake-model", nil)
+	bindIntegrationSessions(t, executor, store, parent)
+	result, runErr := subagent.NewExecutorAdapter(executor).Run(context.Background(), tool.AgentExecRequest{Prompt: "Investigate"})
+	if runErr == nil || result == nil || result.Success || result.AgentID == "" || result.OutputFile == "" {
+		t.Fatalf("failed execution lost transcript identity: result=%#v, err=%v", result, runErr)
+	}
+	saved, err := store.Read(context.Background(), result.AgentID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Identity().Parent == nil || saved.Identity().Parent.Session != parent.ID() || len(saved.Messages()) == 0 {
+		t.Fatalf("failed transcript not linked to parent: %#v", saved)
+	}
+}
+
+func TestAgent_BackgroundFailureRetainsInspectionFile(t *testing.T) {
+	for _, taskLog := range []bool{false, true} {
+		t.Run(fmt.Sprint(taskLog), func(t *testing.T) {
+			options := task.Options{}
+			if taskLog {
+				options.OutputDir = t.TempDir()
+			}
+			task.Initialize(options)
+			t.Cleanup(task.ResetDefault)
+			store, parent := integrationSessions(t)
+			executor := newIntegrationExecutor(t, &testutil.FakeProvider{
+				ErrorAt: 1, ErrorValue: errors.New("invalid API credentials"),
+			}, t.TempDir(), "fake-model", nil)
+			bindIntegrationSessions(t, executor, store, parent)
+			worker, err := executor.RunBackground(tool.AgentExecRequest{Prompt: "Investigate"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			initialFile := worker.GetOutputFile()
+			if !worker.WaitForCompletion(time.Second) {
+				t.Fatal("background failure did not complete")
+			}
+			info := worker.GetStatus()
+			if info.Status != task.StatusFailed || info.AgentSessionID == "" || info.OutputFile == "" {
+				t.Fatalf("failure lost inspection metadata: %#v", info)
+			}
+			if taskLog && info.OutputFile != initialFile {
+				t.Fatalf("failure replaced the task log: %q -> %q", initialFile, info.OutputFile)
+			}
+			if !taskLog {
+				child, err := store.Open(context.Background(), info.AgentSessionID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer child.Close()
+				if info.OutputFile != child.Path() {
+					t.Fatalf("without a task log failure must link the transcript: %#v", info)
+				}
+			}
+		})
+	}
+}
+
 func TestAgent_GeneralExploreMode(t *testing.T) {
-	mp := &testutil.MockProvider{
+	mp := &testutil.FakeProvider{
 		Responses: []llm.CompletionResponse{
 			{
-				Content: "Explored the codebase", StopReason: "end_turn",
-				Usage: llm.Usage{InputTokens: 50, OutputTokens: 25},
+				Content: ai.TextContent("Explored the codebase"), StopReason: ai.StopEndTurn,
+				Usage: llm.Usage{Input: 50, Output: 25},
 			},
 		},
 	}
 
-	executor := subagent.NewExecutor(mp, t.TempDir(), "fake-model", nil)
+	executor := newIntegrationExecutor(t, mp, t.TempDir(), "fake-model", nil)
 	result, err := executor.Run(context.Background(), tool.AgentExecRequest{
 		Mode:        "explore",
 		Prompt:      "Find all Go files",
@@ -53,12 +155,12 @@ func TestAgent_GeneralExploreMode(t *testing.T) {
 }
 
 func TestAgent_UnknownNameUsesDefaultTemplate(t *testing.T) {
-	mp := &testutil.MockProvider{
+	mp := &testutil.FakeProvider{
 		Responses: []llm.CompletionResponse{
-			{Content: "completed with default template", StopReason: "end_turn"},
+			{Content: ai.TextContent("completed with default template"), StopReason: ai.StopEndTurn},
 		},
 	}
-	executor := subagent.NewExecutor(mp, t.TempDir(), "fake-model", nil)
+	executor := newIntegrationExecutor(t, mp, t.TempDir(), "fake-model", nil)
 
 	result, err := executor.Run(context.Background(), tool.AgentExecRequest{
 		Agent:  "NonExistent",
@@ -77,14 +179,14 @@ func TestAgent_MaxStepsRespected(t *testing.T) {
 	responses := make([]llm.CompletionResponse, 505)
 	for i := range responses {
 		responses[i] = llm.CompletionResponse{
-			StopReason: "tool_use",
-			ToolCalls:  []core.ToolCall{{ID: "tc", Name: "UnknownTool", Input: "{}"}},
-			Usage:      llm.Usage{InputTokens: 1, OutputTokens: 1},
+			StopReason: ai.StopToolUse,
+			Content:    ai.Content{ai.ToolCallBlock(core.ToolCall{ID: fmt.Sprintf("tc-%d", i), Name: "UnknownTool", Input: "{}"})},
+			Usage:      llm.Usage{Input: 1, Output: 1},
 		}
 	}
 
-	executor := subagent.NewExecutor(
-		&testutil.MockProvider{Responses: responses},
+	executor := newIntegrationExecutor(t,
+		&testutil.FakeProvider{Responses: responses},
 		t.TempDir(), "fake-model", nil,
 	)
 	result, err := executor.Run(context.Background(), tool.AgentExecRequest{
@@ -115,16 +217,16 @@ func TestAgent_ModelResolution(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mp := &testutil.MockProvider{
+			mp := &testutil.FakeProvider{
 				Responses: []llm.CompletionResponse{
-					{Content: "ok", StopReason: "end_turn"},
+					{Content: ai.TextContent("ok"), StopReason: ai.StopEndTurn},
 				},
 			}
-			executor := subagent.NewExecutor(mp, t.TempDir(), tt.parentModel, nil)
+			executor := newIntegrationExecutor(t, mp, t.TempDir(), tt.parentModel, nil)
 
-			if tt.parentModel != "" && executor.GetParentModelID() != tt.parentModel {
+			if tt.parentModel != "" && executor.ParentModelID() != tt.parentModel {
 				t.Errorf("parent model mismatch: got %q, want %q",
-					executor.GetParentModelID(), tt.parentModel)
+					executor.ParentModelID(), tt.parentModel)
 			}
 
 			_, err := executor.Run(context.Background(), tool.AgentExecRequest{
@@ -169,26 +271,24 @@ func TestAgent_ExploreMode_BlocksWrites(t *testing.T) {
 	// Also verify at the executor level: run an explore-mode agent with a Write tool
 	// call queued. The tool call should be rejected (not executed), and the agent
 	// should still complete because the LLM gets the error result and ends turn.
-	mp := &testutil.MockProvider{
+	mp := &testutil.FakeProvider{
 		Responses: []llm.CompletionResponse{
 			// First response: LLM tries to write a file
 			{
-				StopReason: "tool_use",
-				ToolCalls: []core.ToolCall{
-					{ID: "tc1", Name: "Write", Input: `{"file_path":"/tmp/x.txt","content":"hello"}`},
-				},
-				Usage: llm.Usage{InputTokens: 20, OutputTokens: 10},
+				StopReason: ai.StopToolUse,
+				Content:    testutil.ToolCallContent(core.ToolCall{ID: "tc1", Name: "Write", Input: `{"file_path":"/tmp/x.txt","content":"hello"}`}),
+				Usage:      llm.Usage{Input: 20, Output: 10},
 			},
 			// Second response: LLM acknowledges the error and ends
 			{
-				Content:    "Cannot write files in explore mode",
-				StopReason: "end_turn",
-				Usage:      llm.Usage{InputTokens: 30, OutputTokens: 15},
+				Content:    ai.TextContent("Cannot write files in explore mode"),
+				StopReason: ai.StopEndTurn,
+				Usage:      llm.Usage{Input: 30, Output: 15},
 			},
 		},
 	}
 
-	executor := subagent.NewExecutor(mp, t.TempDir(), "fake-model", nil)
+	executor := newIntegrationExecutor(t, mp, t.TempDir(), "fake-model", nil)
 	result, err := executor.Run(context.Background(), tool.AgentExecRequest{
 		Mode:   "explore",
 		Prompt: "try to write a file",
@@ -240,17 +340,17 @@ func TestAgent_SubagentHooks_Fire(t *testing.T) {
 
 	engine := hook.NewEngine(settings, "test-session-id", tmpDir, "")
 
-	mp := &testutil.MockProvider{
+	mp := &testutil.FakeProvider{
 		Responses: []llm.CompletionResponse{
 			{
-				Content:    "done",
-				StopReason: "end_turn",
-				Usage:      llm.Usage{InputTokens: 10, OutputTokens: 5},
+				Content:    ai.TextContent("done"),
+				StopReason: ai.StopEndTurn,
+				Usage:      llm.Usage{Input: 10, Output: 5},
 			},
 		},
 	}
 
-	executor := subagent.NewExecutor(mp, tmpDir, "fake-model", engine)
+	executor := newIntegrationExecutor(t, mp, tmpDir, "fake-model", engine)
 	_, err := executor.Run(context.Background(), tool.AgentExecRequest{
 		Prompt: "test hooks",
 	})
@@ -278,18 +378,18 @@ func TestAgent_SubagentHooks_Fire(t *testing.T) {
 
 func TestAgent_BackgroundExecution(t *testing.T) {
 	task.Initialize(task.Options{})
-	t.Cleanup(task.ResetDefaultTracker)
+	t.Cleanup(task.ResetDefault)
 
-	mp := &testutil.MockProvider{
+	mp := &testutil.FakeProvider{
 		Responses: []llm.CompletionResponse{
 			{
-				Content: "background result", StopReason: "end_turn",
-				Usage: llm.Usage{InputTokens: 10, OutputTokens: 5},
+				Content: ai.TextContent("background result"), StopReason: ai.StopEndTurn,
+				Usage: llm.Usage{Input: 10, Output: 5},
 			},
 		},
 	}
 
-	executor := subagent.NewExecutor(mp, t.TempDir(), "fake-model", nil)
+	executor := newIntegrationExecutor(t, mp, t.TempDir(), "fake-model", nil)
 	agentTask, err := executor.RunBackground(tool.AgentExecRequest{
 		Prompt:      "background task",
 		Description: "bg test",
@@ -317,28 +417,22 @@ func TestAgent_OnActivityReceivesToolUpdates(t *testing.T) {
 		t.Fatalf("WriteFile(README): %v", err)
 	}
 
-	mp := &testutil.MockProvider{
+	mp := &testutil.FakeProvider{
 		Responses: []llm.CompletionResponse{
 			{
-				StopReason: "tool_use",
-				Usage:      llm.Usage{InputTokens: 10, OutputTokens: 3},
-				ToolCalls: []core.ToolCall{
-					{
-						ID:    "tc1",
-						Name:  "Read",
-						Input: `{"file_path":"README.md"}`,
-					},
-				},
+				StopReason: ai.StopToolUse,
+				Usage:      llm.Usage{Input: 10, Output: 3},
+				Content:    testutil.ToolCallContent(core.ToolCall{ID: "tc1", Name: "Read", Input: `{"file_path":"README.md"}`}),
 			},
 			{
-				Content:    "Read complete",
-				StopReason: "end_turn",
-				Usage:      llm.Usage{InputTokens: 20, OutputTokens: 5},
+				Content:    ai.TextContent("Read complete"),
+				StopReason: ai.StopEndTurn,
+				Usage:      llm.Usage{Input: 20, Output: 5},
 			},
 		},
 	}
 
-	executor := subagent.NewExecutor(mp, tmpDir, "fake-model", nil)
+	executor := newIntegrationExecutor(t, mp, tmpDir, "fake-model", nil)
 	var activity []string
 	result, err := executor.Run(context.Background(), tool.AgentExecRequest{
 		Mode:   "explore",
@@ -375,5 +469,17 @@ func TestAgent_OnActivityReceivesToolUpdates(t *testing.T) {
 		if slices.Contains(result.Activity, telemetry) {
 			t.Fatalf("result trace should not carry telemetry %q: %#v", telemetry, result.Activity)
 		}
+	}
+}
+
+func TestAgent_SmallBudgetStopsTheActualRuntime(t *testing.T) {
+	provider := &testutil.FakeProvider{Responses: []llm.CompletionResponse{
+		{Content: ai.Content{{Type: ai.BlockToolCall, ToolCall: &ai.ToolCall{ID: "read-1", Name: "Read", Input: `{"file_path":"missing.go"}`}}}, StopReason: ai.StopToolUse},
+		{Content: ai.TextContent("Should not reach another inference"), StopReason: ai.StopEndTurn},
+	}}
+	executor := newIntegrationExecutor(t, provider, t.TempDir(), "worker-model", nil)
+	result, err := executor.Run(context.Background(), tool.AgentExecRequest{Prompt: "Investigate", MaxSteps: 1})
+	if err != nil || result == nil || result.Success || len(provider.Calls) != 1 || !strings.Contains(result.Error, "maximum steps (1)") {
+		t.Fatalf("explicit budget did not stop the runtime: calls=%d, result=%+v, err=%v", len(provider.Calls), result, err)
 	}
 }

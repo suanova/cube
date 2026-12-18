@@ -4,23 +4,21 @@ import (
 	_ "embed"
 	"os"
 	"path/filepath"
-
-	"github.com/genai-io/san/internal/confdir"
 )
 
 //go:embed README.md.tmpl
 var readmeTemplate string
 
-// UserDir returns the user-level personas root (~/.cube/personas).
+// UserDir returns the user-level personas root (~/.san/personas).
 func UserDir() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(confdir.Dir(home), "personas"), nil
+	return personasDir(home), nil
 }
 
-// EnsureUserDir creates ~/.cube/personas/ and writes README.md if missing.
+// EnsureUserDir creates ~/.san/personas/ and writes README.md if missing.
 // Idempotent: an existing README is not overwritten.
 func EnsureUserDir() error {
 	dir, err := UserDir()

@@ -1,84 +1,103 @@
 package setting
 
-import "testing"
+import (
+	"reflect"
+	"testing"
 
-// TestClonePreservesAllScalarFields guards against Clone() drift that would
-// silently revert a setting to its default at startup: every scalar field on
-// Data must round-trip through Clone. New fields should be added here at the
-// same time they are added to Clone().
-func TestClonePreservesAllScalarFields(t *testing.T) {
-	yes := true
+	"github.com/genai-io/san/internal/core"
+)
+
+// TestCloneCopiesEveryField guards against Clone() drift that would silently
+// revert a setting to its default at startup (it has dropped AutoSkill and
+// bashPreviewLines before). The source sets every field of Data — a new field
+// left out of it fails the test — and the clone must equal it without sharing
+// any pointer, slice or map.
+func TestCloneCopiesEveryField(t *testing.T) {
+	yes, no, three := true, false, 3
+	skill := AutoSkillSettings{Skills: AutoSkillPermissions{DenyCreate: true}, Strategy: "custom"}
 	src := &Data{
-		Model:          "claude-opus-4-7",
-		Theme:          "dark",
-		SearchProvider: "exa",
-		AllowBypass:    &yes,
-		Persona:        "ml-researcher",
-		SelfLearn: SelfLearnSettings{
-			Memory:   SelfLearnMemory{Enabled: true, MaxKB: 15},
-			Skills:   SelfLearnSkills{DenyCreate: true},
-			Strategy: "custom",
-		},
+		Permissions:             PermissionSettings{DefaultMode: "plan", Allow: []string{"Read"}, Deny: []string{"Bash(rm:*)"}, Ask: []string{"Write"}},
+		Model:                   "claude-opus-4-7",
+		SubagentModel:           "inherit",
+		Hooks:                   map[string][]Hook{"PreToolUse": {{Matcher: "Bash", Hooks: []HookCmd{{Type: "command", Command: "true"}}}}},
+		Env:                     map[string]string{"K": "v"},
+		EnabledPlugins:          map[string]bool{"p": true},
+		DisabledTools:           map[string]bool{"WebFetch": true},
+		Theme:                   "dark",
+		SearchProvider:          "exa",
+		AllowBypass:             &yes,
+		AutoUpdate:              &no,
+		AutoMemory:              &no,
+		AutoMemoryDirectory:     "~/notes",
+		MemoryRecallLookup:      MemoryRecallWait,
+		MemoryRecallTimeout:     "3s",
+		MemoryPreviewLines:      100,
+		MemoryPreviewKB:         12,
+		MemoryUpdate:            &yes,
+		StreamFirstChunkTimeout: "5m",
+		StreamIdleTimeout:       "2m",
+		HookUITimeout:           "30s",
+		Compaction:              &core.CompactionPolicy{Percent: 75, TokensK: 100},
+		ContextBar:              &yes,
+		GitBar:                  &yes,
+		ThinkingDisplay:         ThinkingDisplayCollapsed,
+		BashPreviewLines:        &three,
+		AgentPreviewLines:       &three,
+		Persona:                 "ml-researcher",
+		AutoSkill:               skill,
+		SkillUpdate:             &yes,
+		AutoPilot:               AutoPilotSettings{Model: "openai/gpt"},
+		Recap:                   RecapSettings{AfterMinutes: 9, Turns: 7},
+		LastOperationMode:       "auto",
+	}
+	v := reflect.ValueOf(*src)
+	for i := range v.NumField() {
+		if v.Field(i).IsZero() {
+			t.Fatalf("set Data.%s in this test's source so Clone is checked for it", v.Type().Field(i).Name)
+		}
 	}
 
 	dst := src.Clone()
-
-	if dst.Model != src.Model {
-		t.Errorf("Model: got %q, want %q", dst.Model, src.Model)
+	if !reflect.DeepEqual(dst, src) {
+		t.Fatalf("Clone differs from its source:\n got %+v\nwant %+v", dst, src)
 	}
-	if dst.Theme != src.Theme {
-		t.Errorf("Theme: got %q, want %q", dst.Theme, src.Theme)
-	}
-	if dst.SearchProvider != src.SearchProvider {
-		t.Errorf("SearchProvider: got %q, want %q", dst.SearchProvider, src.SearchProvider)
-	}
-	if dst.AllowBypass == nil || *dst.AllowBypass != *src.AllowBypass {
-		t.Errorf("AllowBypass: got %v, want %v", dst.AllowBypass, src.AllowBypass)
-	}
-	if dst.Persona != src.Persona {
-		t.Errorf("Persona: got %q, want %q", dst.Persona, src.Persona)
-	}
-	// SelfLearn is value-typed; the whole struct (incl. nested Memory /
-	// Skills) must survive. Skipping this row caused /config to silently
-	// show stale defaults until the bug was caught.
-	if dst.SelfLearn != src.SelfLearn {
-		t.Errorf("SelfLearn: got %+v, want %+v", dst.SelfLearn, src.SelfLearn)
+	*dst.BashPreviewLines = 9
+	dst.Permissions.Allow[0] = "changed"
+	dst.Env["K"] = "changed"
+	dst.Hooks["PreToolUse"][0].Hooks[0].Command = "changed"
+	if *src.BashPreviewLines != 3 || src.Permissions.Allow[0] != "Read" || src.Env["K"] != "v" || src.Hooks["PreToolUse"][0].Hooks[0].Command != "true" {
+		t.Fatal("Clone shares storage with its source")
 	}
 }
 
-// TestMergeSettingsPreservesSelfLearn guards the merger gap that left the
+// TestMergeSettingsPreservesAutoSkill guards the merger gap that left the
 // entire L1 feature unreachable from settings.json: mergeSettings used to
-// drop the SelfLearn field on every load and every save merge.
-func TestMergeSettingsPreservesSelfLearn(t *testing.T) {
+// drop the AutoSkill field on every load and every save merge.
+func TestMergeSettingsPreservesAutoSkill(t *testing.T) {
 	base := &Data{
-		SelfLearn: SelfLearnSettings{
-			Memory: SelfLearnMemory{Enabled: true, MaxKB: 15},
-			Skills: SelfLearnSkills{DenyUpdate: true},
+		AutoSkill: AutoSkillSettings{
+			Skills: AutoSkillPermissions{DenyUpdate: true},
 		},
 	}
 	overlay := &Data{
-		SelfLearn: SelfLearnSettings{
-			Skills:   SelfLearnSkills{DenyCreate: true},
+		AutoSkill: AutoSkillSettings{
+			Skills:   AutoSkillPermissions{DenyCreate: true},
 			Strategy: "overlay strategy",
 		},
 	}
 	got := mergeSettings(base, overlay)
 
-	// Memory comes entirely from base since overlay didn't touch it.
-	if !got.SelfLearn.Memory.Enabled || got.SelfLearn.Memory.MaxKB != 15 {
-		t.Errorf("Memory: got %+v, want base passthrough", got.SelfLearn.Memory)
-	}
 	// Skills field-merges: Deny* OR across levels (overlay's DenyCreate + base's
 	// DenyUpdate both survive); the shared Strategy coalesces from the overlay.
-	if !got.SelfLearn.Skills.DenyCreate || !got.SelfLearn.Skills.DenyUpdate || got.SelfLearn.Strategy != "overlay strategy" {
-		t.Errorf("Skills: got %+v, want merged overlay", got.SelfLearn.Skills)
+	if !got.AutoSkill.Skills.DenyCreate || !got.AutoSkill.Skills.DenyUpdate || got.AutoSkill.Strategy != "overlay strategy" {
+		t.Errorf("Skills: got %+v, want merged overlay", got.AutoSkill.Skills)
 	}
 
 	// Symmetric: a base-only field survives an overlay that doesn't mention it.
-	baseOnly := &Data{SelfLearn: SelfLearnSettings{Memory: SelfLearnMemory{Enabled: true}}}
+	baseOnly := &Data{AutoSkill: AutoSkillSettings{Skills: AutoSkillPermissions{DenyDelete: true}}}
 	emptyOverlay := &Data{}
 	got = mergeSettings(baseOnly, emptyOverlay)
-	if !got.SelfLearn.Memory.Enabled {
-		t.Errorf("base-only SelfLearn must survive empty overlay; got %+v", got.SelfLearn)
+	if !got.AutoSkill.Skills.DenyDelete {
+		t.Errorf("base-only AutoSkill must survive empty overlay; got %+v", got.AutoSkill)
 	}
 }

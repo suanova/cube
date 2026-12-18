@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/genai-io/san/internal/infra/confdir"
 	"github.com/genai-io/san/internal/setting"
+	"github.com/genai-io/san/internal/skill"
 )
 
 const (
@@ -100,15 +102,15 @@ func ResolveSkills(manifest *Manifest, pluginPath string) []string {
 			continue
 		}
 		if info.IsDir() {
-			// Scan for skill directories (containing SKILL.md or skill.md)
+			// Scan for skill directories (containing SKILL.md, any case)
 			entries, err := os.ReadDir(p)
 			if err != nil {
 				continue
 			}
 			for _, entry := range entries {
-				if entry.IsDir() {
+				if confdir.ResolvesToDir(p, entry) {
 					skillDir := filepath.Join(p, entry.Name())
-					if hasSkillFile(skillDir) {
+					if skill.FindSkillFile(skillDir) != "" {
 						skills = append(skills, skillDir)
 					}
 				}
@@ -134,9 +136,11 @@ func collectMarkdownFiles(paths []string) []string {
 			continue
 		}
 		if info.IsDir() {
-			if files, err := scanMarkdownFiles(p); err == nil {
-				result = append(result, files...)
-			}
+			confdir.WalkFiles(p, func(path string) {
+				if strings.HasSuffix(path, ".md") {
+					result = append(result, path)
+				}
+			})
 		} else if strings.HasSuffix(p, ".md") {
 			result = append(result, p)
 		}
@@ -211,31 +215,6 @@ func resolveConfigMap[T any](
 	default:
 		return zero
 	}
-}
-
-// hasSkillFile checks if a directory contains SKILL.md or skill.md.
-func hasSkillFile(dir string) bool {
-	for _, name := range []string{"SKILL.md", "skill.md"} {
-		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
-			return true
-		}
-	}
-	return false
-}
-
-// scanMarkdownFiles recursively scans a directory for markdown files.
-func scanMarkdownFiles(dir string) ([]string, error) {
-	var files []string
-	err := filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() && strings.HasSuffix(path, ".md") {
-			files = append(files, path)
-		}
-		return nil
-	})
-	return files, err
 }
 
 // loadHooksFile loads hooks configuration from a JSON file.

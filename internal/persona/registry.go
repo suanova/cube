@@ -7,7 +7,7 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/genai-io/san/internal/confdir"
+	"github.com/genai-io/san/internal/infra/confdir"
 )
 
 var (
@@ -46,7 +46,7 @@ func Initialize(cwd string) {
 }
 
 // Registry holds the personas discovered on disk plus the virtual default. It
-// scans both ~/.cube/personas/ and <cwd>/.san/personas/.
+// scans user and project persona roots, preferring .cube to .san within each scope.
 //
 // The Registry is read-only after construction; the active persona is stored
 // in settings, not in the registry.
@@ -75,11 +75,15 @@ func (r *Registry) Reload() {
 func (r *Registry) reload() {
 	// Real persona directories are authoritative.
 	items := []*Persona{DefaultPersona()}
-	if home, err := os.UserHomeDir(); err == nil {
-		items = append(items, loadDir(filepath.Join(confdir.Dir(home), "personas"), ScopeUser)...)
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		for _, root := range personaRoots(home) {
+			items = append(items, loadDir(root, ScopeUser)...)
+		}
 	}
 	if r.cwd != "" {
-		items = append(items, loadDir(filepath.Join(confdir.Dir(r.cwd), "personas"), ScopeProject)...)
+		for _, root := range personaRoots(r.cwd) {
+			items = append(items, loadDir(root, ScopeProject)...)
+		}
 	}
 	byName := dedupeByScope(items)
 
@@ -152,7 +156,7 @@ func loadDir(root string, scope Scope) []*Persona {
 	}
 	var out []*Persona
 	for _, e := range entries {
-		if !e.IsDir() || strings.EqualFold(e.Name(), DefaultName) {
+		if !confdir.ResolvesToDir(root, e) || strings.EqualFold(e.Name(), DefaultName) {
 			continue
 		}
 		p, ok := parseDir(filepath.Join(root, e.Name()))

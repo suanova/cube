@@ -13,13 +13,13 @@ import (
 type Scope string
 
 const (
-	// ScopeUser is ~/.cube/plugins/ (personal plugins, default)
+	// ScopeUser is ~/.san/plugins/ (personal plugins, default)
 	ScopeUser Scope = "user"
 
-	// ScopeProject is .cube/plugins/ (team plugins, git-tracked)
+	// ScopeProject is .san/plugins/ (team plugins, git-tracked)
 	ScopeProject Scope = "project"
 
-	// ScopeLocal is .cube/plugins-local/ (local plugins, gitignored)
+	// ScopeLocal is .san/plugins-local/ (local plugins, gitignored)
 	ScopeLocal Scope = "local"
 
 	// ScopeManaged is managed plugins (read-only, system-level)
@@ -173,31 +173,6 @@ type Author struct {
 	URL   string `json:"url,omitempty"`
 }
 
-// AuthorFromAny parses author from either a string or Author object.
-func AuthorFromAny(v any) *Author {
-	if v == nil {
-		return nil
-	}
-	switch a := v.(type) {
-	case string:
-		return &Author{Name: a}
-	case map[string]any:
-		author := &Author{}
-		if name, ok := a["name"].(string); ok {
-			author.Name = name
-		}
-		if email, ok := a["email"].(string); ok {
-			author.Email = email
-		}
-		if url, ok := a["url"].(string); ok {
-			author.URL = url
-		}
-		return author
-	default:
-		return nil
-	}
-}
-
 // InstalledPluginsV2 represents the installed_plugins.json version 2 format.
 // This is compatible with Claude Code's format.
 type InstalledPluginsV2 struct {
@@ -267,43 +242,12 @@ type KnownMarketplaces struct {
 }
 
 // MarketplaceMetadata represents the marketplace.json file in a marketplace root.
-// Supports both flat format (version/description at top level) and nested format
-// (version/description inside a "metadata" object), as used by Claude Code.
 type MarketplaceMetadata struct {
 	Name        string              `json:"name"`
 	Version     string              `json:"version,omitempty"`
 	Description string              `json:"description,omitempty"`
 	Owner       *Author             `json:"owner,omitempty"`
 	Plugins     []MarketplacePlugin `json:"plugins,omitempty"`
-	Metadata    *MarketplaceExtra   `json:"metadata,omitempty"`
-}
-
-// MarketplaceExtra holds metadata fields that may be nested under "metadata".
-type MarketplaceExtra struct {
-	Version     string `json:"version,omitempty"`
-	Description string `json:"description,omitempty"`
-}
-
-// GetVersion returns version, preferring the top-level field over nested metadata.
-func (m *MarketplaceMetadata) GetVersion() string {
-	if m.Version != "" {
-		return m.Version
-	}
-	if m.Metadata != nil {
-		return m.Metadata.Version
-	}
-	return ""
-}
-
-// GetDescription returns description, preferring the top-level field over nested metadata.
-func (m *MarketplaceMetadata) GetDescription() string {
-	if m.Description != "" {
-		return m.Description
-	}
-	if m.Metadata != nil {
-		return m.Metadata.Description
-	}
-	return ""
 }
 
 // Plugin source kinds, mirroring Claude Code's marketplace.json plugin sources.

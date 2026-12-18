@@ -3,61 +3,74 @@ package testutil
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/genai-io/san/internal/core"
+	"github.com/genai-io/san/internal/flow"
 	"github.com/genai-io/san/internal/llm"
 	"github.com/genai-io/san/internal/tool"
 	"github.com/genai-io/san/internal/tool/toolresult"
+	"github.com/genai-io/sdk-go/pkg/ai"
 )
 
 // ---------------------------------------------------------------------------
 // Client helpers
 // ---------------------------------------------------------------------------
 
-// NewTestClient wraps a FakeLLM in a llm.Client ready for use in loops
-// or compact calls. This avoids repeating the FakeProvider wiring in every test.
-func NewTestClient(fake *llm.FakeLLM) *llm.Client {
-	return llm.NewClient(&FakeProvider{Client: fake}, "fake-model", 8192)
+// NewTestClient fixes a model on a FakeProvider, ready for use in loops or
+// compact calls.
+func NewTestClient(fake *FakeProvider) *llm.Client {
+	return llm.NewClient(fake, "fake-model", 8192)
 }
 
 // ---------------------------------------------------------------------------
 // Response builders
 // ---------------------------------------------------------------------------
 
+// ToolCallContent lays calls down as the ordered blocks a model produces: one
+// block each, in the order it asked for them.
+func ToolCallContent(calls ...core.ToolCall) ai.Content {
+	out := make(ai.Content, 0, len(calls))
+	for _, c := range calls {
+		out = append(out, ai.ToolCallBlock(c))
+	}
+	return out
+}
+
 // ToolCallResponse builds a CompletionResponse that triggers a single tool_use.
 func ToolCallResponse(toolName, toolID, input string) llm.CompletionResponse {
 	return llm.CompletionResponse{
-		StopReason: "tool_use",
-		ToolCalls:  []core.ToolCall{{ID: toolID, Name: toolName, Input: input}},
-		Usage:      llm.Usage{InputTokens: 10, OutputTokens: 5},
+		StopReason: ai.StopToolUse,
+		Content:    ToolCallContent(core.ToolCall{ID: toolID, Name: toolName, Input: input}),
+		Usage:      llm.Usage{Input: 10, Output: 5},
 	}
 }
 
 // MultiToolCallResponse builds a CompletionResponse with multiple tool calls.
 func MultiToolCallResponse(calls ...core.ToolCall) llm.CompletionResponse {
 	return llm.CompletionResponse{
-		StopReason: "tool_use",
-		ToolCalls:  calls,
-		Usage:      llm.Usage{InputTokens: 10, OutputTokens: 5},
+		StopReason: ai.StopToolUse,
+		Content:    ToolCallContent(calls...),
+		Usage:      llm.Usage{Input: 10, Output: 5},
 	}
 }
 
 // EndTurnResponse builds a simple end_turn response with default usage.
 func EndTurnResponse(content string) llm.CompletionResponse {
 	return llm.CompletionResponse{
-		Content:    content,
-		StopReason: "end_turn",
-		Usage:      llm.Usage{InputTokens: 10, OutputTokens: 5},
+		Content:    ai.TextContent(content),
+		StopReason: ai.StopEndTurn,
+		Usage:      llm.Usage{Input: 10, Output: 5},
 	}
 }
 
 // EndTurnResponseWithUsage builds an end_turn response with custom token counts.
 func EndTurnResponseWithUsage(content string, input, output int) llm.CompletionResponse {
 	return llm.CompletionResponse{
-		Content:    content,
-		StopReason: "end_turn",
-		Usage:      llm.Usage{InputTokens: input, OutputTokens: output},
+		Content:    ai.TextContent(content),
+		StopReason: ai.StopEndTurn,
+		Usage:      llm.Usage{Input: input, Output: output},
 	}
 }
 
@@ -72,7 +85,6 @@ func RegisterFakeTool(t *testing.T, name, result string) {
 	tool.Register(&fakeTool{name: name, result: result})
 	t.Cleanup(func() {
 		tool.Unregister(name)
-		tool.ResetDefaultRegistry()
 	})
 }
 
@@ -88,7 +100,7 @@ func (f *fakeTool) Schema() core.ToolSchema {
 	return core.ToolSchema{
 		Name:        f.name,
 		Description: "fake tool for testing",
-		Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
+		Definition:  map[string]any{"type": "object", "properties": map[string]any{}},
 	}
 }
 func (f *fakeTool) Execute(_ context.Context, _ map[string]any, _ string) toolresult.ToolResult {
@@ -103,41 +115,26 @@ func (f *fakeTool) Execute(_ context.Context, _ map[string]any, _ string) toolre
 // Fake / mock providers
 // ---------------------------------------------------------------------------
 
-// FakeProvider wraps a FakeClient as a llm.Provider.
-// Use this when the code under test expects a llm.Provider and you
-// want to control responses via FakeClient.
-type FakeProvider struct {
-	Client *llm.FakeLLM
+// LaunchFlow saves definition as a project flow and launches it by name, the
+// way users start one, returning the scheduler task ID.
+func LaunchFlow(t testing.TB, flows *flow.Scheduler, definition string, inputs map[string]string) string {
+	t.Helper()
+	dir := flow.DefinitionDir(filepath.Join(t.TempDir(), ".san"))
+	flows.SetSearchPaths([]string{dir})
+	w, err := flow.Parse(definition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := w.Name
+	if name == "" {
+		name = "inline"
+	}
+	if err := flow.SaveDefinition(name, definition, "", dir); err != nil {
+		t.Fatal(err)
+	}
+	id, err := flows.Launch(name, inputs, 120)
+	if err != nil {
+		t.Fatalf("launch flow: %v", err)
+	}
+	return id
 }
-
-func (p *FakeProvider) Stream(ctx context.Context, opts llm.CompletionOptions) <-chan llm.StreamChunk {
-	return p.Client.Stream(ctx, opts.Messages, opts.Tools, opts.SystemPrompt)
-}
-func (p *FakeProvider) ListModels(_ context.Context) ([]llm.ModelInfo, error) { return nil, nil }
-func (p *FakeProvider) Name() string                                          { return p.Client.Name() }
-
-// MockProvider is a standalone llm.Provider backed by a response queue.
-// Unlike FakeProvider, it does not require a FakeClient — use this when the
-// code under test (e.g., agent.Executor) creates its own client internally.
-type MockProvider struct {
-	Responses []llm.CompletionResponse
-	callIdx   int
-}
-
-func (m *MockProvider) Stream(_ context.Context, _ llm.CompletionOptions) <-chan llm.StreamChunk {
-	ch := make(chan llm.StreamChunk, 1)
-	go func() {
-		defer close(ch)
-		var resp llm.CompletionResponse
-		if m.callIdx < len(m.Responses) {
-			resp = m.Responses[m.callIdx]
-			m.callIdx++
-		} else {
-			resp = llm.CompletionResponse{Content: "no more responses", StopReason: "end_turn"}
-		}
-		ch <- llm.StreamChunk{Type: llm.ChunkTypeDone, Response: &resp}
-	}()
-	return ch
-}
-func (m *MockProvider) ListModels(_ context.Context) ([]llm.ModelInfo, error) { return nil, nil }
-func (m *MockProvider) Name() string                                          { return "mock" }

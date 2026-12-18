@@ -1,16 +1,17 @@
 // Package config provides multi-level settings management for San.
 // Data are loaded from multiple sources with the following priority (lowest to highest):
 //  1. ~/.claude/settings.json (Claude user level - compatibility)
-//  2. ~/.cube/settings.json (Cube user level)
+//  2. ~/.san/settings.json (San user level)
 //  3. .claude/settings.json (Claude project level - compatibility)
-//  4. .cube/settings.json (Cube project level)
+//  4. .san/settings.json (San project level)
 //  5. .claude/settings.local.json (Claude local level - compatibility)
-//  6. .cube/settings.local.json (San local level)
+//  6. .san/settings.local.json (San local level)
 //  7. Environment variables / CLI arguments
 //  8. managed-settings.json (system level - cannot be overridden)
 package setting
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -20,23 +21,68 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/genai-io/san/internal/confdir"
+	"github.com/genai-io/san/internal/core"
+	"github.com/genai-io/san/internal/infra/confdir"
 )
 
-// Data represents the complete San configuration.
+// How the model's reasoning is drawn. This is a display preference only: it
+// never changes what the provider is asked to reason about (that is thinking
+// effort — see llm.ThinkingEffortForModel).
+const (
+	// ThinkingDisplayFull draws the reasoning body, live and in scrollback.
+	ThinkingDisplayFull = "full"
+	// ThinkingDisplayCollapsed draws no reasoning body anywhere; the live tail
+	// shows the waiting star and the settled turn a single
+	// "✦ Thought for 3.2s" line. Opt in when a reasoning model's transcript is
+	// mostly thinking and it buries the operations and the answer — committed
+	// native scrollback is permanent, so the noise cannot be cleaned up
+	// after the fact.
+	ThinkingDisplayCollapsed = "collapsed"
+	// ThinkingDisplayHidden draws nothing at all, not even the
+	// "Thought for 3.2s" line.
+	ThinkingDisplayHidden = "hidden"
+)
+
+// DefaultThinkingDisplay is what an unset or unrecognized value resolves to.
+// Full, so the preference is opt-in: a reasoning model's answer is not made
+// less legible by default for users who never asked for it.
+const DefaultThinkingDisplay = ThinkingDisplayFull
+
+// Data represents the complete Cube configuration.
 type Data struct {
-	Permissions    PermissionSettings `json:"permissions,omitempty"`
-	Model          string             `json:"model,omitempty"`
-	Hooks          map[string][]Hook  `json:"hooks,omitempty"`
-	Env            map[string]string  `json:"env,omitempty"`
-	EnabledPlugins map[string]bool    `json:"enabledPlugins,omitempty"`
-	DisabledTools  map[string]bool    `json:"disabledTools,omitempty"`
-	Theme          string             `json:"theme,omitempty"`
-	SearchProvider string             `json:"searchProvider,omitempty"`
+	Permissions PermissionSettings `json:"permissions,omitzero"`
+	Model       string             `json:"model,omitempty"`
+	// SubagentModel selects the default worker model; empty or "inherit" uses the parent.
+	SubagentModel  string            `json:"subagentModel,omitempty"`
+	Hooks          map[string][]Hook `json:"hooks,omitempty"`
+	Env            map[string]string `json:"env,omitempty"`
+	EnabledPlugins map[string]bool   `json:"enabledPlugins,omitempty"`
+	DisabledTools  map[string]bool   `json:"disabledTools,omitempty"`
+	Theme          string            `json:"theme,omitempty"`
+	SearchProvider string            `json:"searchProvider,omitempty"`
 	// AllowBypass gates Bypass Permissions mode. Opt-out: nil/absent means
 	// allowed (bypass is in the Shift+Tab cycle by default); set false to
 	// lock it out. Read via Settings.AllowBypass().
 	AllowBypass *bool `json:"allowBypass,omitempty"`
+	// AutoUpdate lets an installer-managed binary update itself in the
+	// background at startup. Opt-out: nil/absent means on. Read via
+	// Settings.AutoUpdate(); SAN_DISABLE_AUTOUPDATE overrides it.
+	AutoUpdate *bool `json:"autoUpdate,omitempty"`
+	// AutoMemory lets the agent keep its own per-project memory. Opt-out:
+	// nil/absent means on. Read via Settings.AutoMemory();
+	// SAN_DISABLE_AUTO_MEMORY overrides it.
+	AutoMemory *bool `json:"autoMemory,omitempty"`
+	// AutoMemoryDirectory overrides the repository's memory location only in the
+	// main checkout's untracked settings.local.json. Other files round-trip it
+	// but do not control storage (see MemoryStoreFor).
+	AutoMemoryDirectory string `json:"autoMemoryDirectory,omitempty"`
+	// Recall settings are independent of the AutoMemory enable switch.
+	MemoryRecallLookup  MemoryRecallMode `json:"memoryRecallMode,omitempty"`
+	MemoryRecallTimeout string           `json:"memoryRecallTimeout,omitempty"`
+	MemoryPreviewLines  int              `json:"memoryPreviewLines,omitempty"`
+	MemoryPreviewKB     int              `json:"memoryPreviewKB,omitempty"`
+	// MemoryUpdate opts in to automatic memory updates. Nil inherits; absent defaults off.
+	MemoryUpdate *bool `json:"memoryUpdate,omitempty"`
 	// StreamFirstChunkTimeout overrides the core default (5m) for time-to-first-
 	// chunk. A valid time.Duration string (e.g. "5m", "120s"); empty = core default.
 	StreamFirstChunkTimeout string `json:"streamFirstChunkTimeout,omitempty"`
@@ -49,23 +95,45 @@ type Data struct {
 	// legitimately slow prompt gate (e.g. a network-backed secret scanner). A
 	// valid time.Duration string (e.g. "5s", "20s"); empty = the 5s default.
 	HookUITimeout string `json:"hookUITimeout,omitempty"`
+	// Compaction replaces the entire lower-priority policy when present.
+	Compaction *core.CompactionPolicy `json:"compaction,omitempty"`
+
 	// ContextBar toggles the visual context-usage bar ([██████░░░░] 71%) in
 	// the status line. Pointer so an explicit "off" persists distinctly from
 	// "unset"; nil (unset) means off — the bar is opt-in. The numeric
-	// "ctx X/Y" label is unaffected and always shows.
+	// "X/Y" context label is unaffected and always shows.
 	ContextBar *bool `json:"contextBar,omitempty"`
-	// Persona selects an active persona directory under ~/.cube/personas/<name>/
-	// or .cube/personas/<name>/. Empty = no persona override. The persona's own
+	// GitBar enables the optional repository status row. Nil means off;
+	// a pointer preserves an explicit false across settings overlays.
+	GitBar *bool `json:"gitBar,omitempty"`
+	// ThinkingDisplay selects how the model's reasoning is drawn: "full",
+	// "collapsed", or "hidden" (see the ThinkingDisplay* constants). Empty or
+	// unrecognized resolves to DefaultThinkingDisplay. Read via
+	// Data.ThinkingDisplayMode().
+	ThinkingDisplay string `json:"thinkingDisplay,omitempty"`
+	// BashPreviewLines is how many of a shell command's last output lines its
+	// row shows, while it runs and after; 0 shows none. Nil means
+	// DefaultBashPreviewLines. Read via Data.BashPreviewLineCount().
+	BashPreviewLines *int `json:"bashPreviewLines,omitempty"`
+	// AgentPreviewLines bounds the activity preview on Agent rows independently
+	// of shell output. Nil means DefaultAgentPreviewLines; zero hides the preview.
+	AgentPreviewLines *int `json:"agentPreviewLines,omitempty"`
+	// Persona selects an active persona directory under ~/.san/personas/<name>/
+	// or .san/personas/<name>/. Empty = no persona override. The persona's own
 	// settings.json is applied as the highest config overlay (see
 	// ApplyPersonaOverlay).
 	Persona string `json:"persona,omitempty"`
-	// SelfLearn toggles + tunes the self-learning loop (per-turn background
-	// review of memory and skills). Both arms are off by default (opt-in).
-	SelfLearn SelfLearnSettings `json:"selfLearn,omitempty"`
+	// AutoSkill configures background Auto Skill review.
+	AutoSkill AutoSkillSettings `json:"autoSkill,omitzero" yaml:"autoSkill,omitempty"`
+
+	// SkillUpdate opts in to automatic Auto Skill reviews. Nil inherits; absent defaults off.
+	SkillUpdate *bool `json:"skillUpdate,omitempty" yaml:"skillUpdate,omitempty"`
+	// Recap configures when automatic session summaries are shown.
+	Recap RecapSettings `json:"recap,omitzero"`
 	// AutoPilot configures the autopilot copilot: which lifecycle points it
 	// steers, how it drives (model + system prompt), and the mission it steers
 	// toward (JSON key "autoPilot").
-	AutoPilot AutoPilotSettings `json:"autoPilot,omitempty"`
+	AutoPilot AutoPilotSettings `json:"autoPilot,omitzero"`
 	// LastOperationMode is the user-wide mode restored when starting a new session.
 	LastOperationMode string `json:"lastOperationMode,omitempty"`
 }
@@ -79,6 +147,9 @@ type AutoPilotSettings struct {
 	// (e.g. "anthropic/claude-haiku-4-5") routes to that connected provider.
 	// Empty uses the session model.
 	Model string `json:"model,omitempty"`
+	// ThinkingEffort sets the judge model's reasoning rung (e.g. "low"). Empty
+	// keeps the model's default; a rung the model lacks falls back to it.
+	ThinkingEffort string `json:"thinkingEffort,omitempty"`
 	// SystemPrompt replaces the built-in steering prompt inline (edited in the
 	// /autopilot panel). Per-session, like Mission: it rides the transcript and
 	// restores on /resume, but the panel does not write it as the new-session
@@ -93,21 +164,28 @@ type AutoPilotSettings struct {
 	// Mission is the per-session directive the copilot steers toward — the
 	// briefing composed in the /autopilot Mission dialog.
 	Mission string `json:"mission,omitempty"`
+	// MissionState is where the mission's run stands (see MissionState). It is
+	// session state, never a default: it rides the transcript and is stripped
+	// from settings.json and presets.
+	MissionState MissionState `json:"missionState,omitempty"`
 	// Steers selects which lifecycle points the copilot takes the helm at.
-	Steers SteerSettings `json:"steers,omitempty"`
+	Steers SteerSettings `json:"steers,omitzero"`
 	// MaxContinuations caps how many times the TurnEnd steer may auto-continue
 	// a finished turn before yielding to the human. 0 = the default cap,
 	// negative = no cap (see AutoPilotUnlimitedContinuations).
 	MaxContinuations int `json:"maxContinuations,omitempty"`
+	// RecapAfterMinutes is the legacy settings key for recap.afterMinutes.
+	// Retained for settings, presets and session state written by older versions.
+	RecapAfterMinutes int `json:"recapAfterMinutes,omitempty"`
 }
 
 // SteerSettings toggles each point where the copilot steers the session.
 // Field names track the trigger: turnEnd caps the turn; the middle three name
-// the agent event that hands control over. (The mission kick-off is an explicit
-// action — the panel's Start button — not a persisted steer.)
+// the agent event that hands control over. (Starting a mission is an explicit
+// action — the start offer or /goal — not a persisted steer.)
 type SteerSettings struct {
 	// Suggest is the feature switch for the input hint (on by default, in and
-	// out of AutoPilot mode): while a mission is driven it proposes the next
+	// out of AutoPilot mode, like the recap): while a mission is driven it proposes the next
 	// step toward it, otherwise it predicts the human's next input. Tri-state
 	// keeps an explicit off distinct from the default-on zero value.
 	Suggest *bool `json:"suggest,omitempty"`
@@ -117,10 +195,6 @@ type SteerSettings struct {
 	Permission *bool `json:"permission,omitempty"`
 	// BashPrompt answers a running command's interactive prompts.
 	BashPrompt bool `json:"bashPrompt,omitempty"`
-	// Skill approves the copilot's skill loads outright, without the judge — a
-	// deliberate "trust skills" toggle separate from the Permission steer, since
-	// the judge tends to escalate a skill load (it can run scripts).
-	Skill bool `json:"skill,omitempty"`
 	// Question answers an AskUserQuestion on the human's behalf.
 	Question bool `json:"question,omitempty"`
 	// TurnEnd auto-continues a finished turn toward the mission.
@@ -135,6 +209,27 @@ func (s SteerSettings) SuggestOn() bool { return s.Suggest == nil || *s.Suggest 
 // because gray-zone approval is the baseline of autopilot; an explicit false
 // makes the copilot escalate every gray-zone prompt to the human instead.
 func (s SteerSettings) PermissionOn() bool { return s.Permission == nil || *s.Permission }
+
+// MissionState is the lifecycle of a mission's run. Only a running mission is
+// driven: Continue advances it turn by turn, and every other state waits for the
+// human. The zero value is a mission not started yet (shown as "ready");
+// changing the mission text resets it there.
+type MissionState string
+
+const (
+	MissionRunning MissionState = "running" // the copilot is driving it
+	MissionPaused  MissionState = "paused"  // the human stepped in or the copilot handed back; offers to resume
+	MissionDone    MissionState = "done"    // the copilot judged it accomplished; never driven again
+)
+
+// ActiveMission is the mission the copilot should weigh right now: the text,
+// unless its run is done — a finished mission must not keep steering decisions.
+func (a AutoPilotSettings) ActiveMission() string {
+	if a.MissionState == MissionDone {
+		return ""
+	}
+	return strings.TrimSpace(a.Mission)
+}
 
 // AutoPilotDefaultMaxContinuations bounds TurnEnd auto-continuation when the
 // config leaves maxContinuations unset — the single source of truth shared by
@@ -158,20 +253,9 @@ func (a AutoPilotSettings) ContinuationsUnlimited() bool { return a.MaxContinuat
 // choice no stated goal should overrule.
 func (a *AutoPilotSettings) EngageDriving() {
 	a.Steers.BashPrompt = true
-	a.Steers.Skill = true
 	a.Steers.Question = true
 	a.Steers.TurnEnd = true
 	a.MaxContinuations = AutoPilotUnlimitedContinuations
-}
-
-// StopDriving turns off the steers that make the copilot act on its own,
-// leaving the passive safety steers exactly as configured — the wind-down for a
-// mission that ended without a goal to rewind to.
-func (a *AutoPilotSettings) StopDriving() {
-	off := false
-	a.Steers.Suggest = &off
-	a.Steers.Question = false
-	a.Steers.TurnEnd = false
 }
 
 // ResolvedMaxContinuations returns the configured continuation cap, or the
@@ -202,89 +286,69 @@ func (a AutoPilotSettings) Clone() AutoPilotSettings {
 // IsZero reports whether the config is entirely unset — used to keep the value
 // out of persisted session state and settings files when nothing was configured.
 func (a AutoPilotSettings) IsZero() bool {
-	return a.Model == "" && a.SystemPrompt == "" && a.SystemPromptFile == "" &&
-		a.Mission == "" && a.MaxContinuations == 0 &&
+	return a.Model == "" && a.ThinkingEffort == "" && a.SystemPrompt == "" && a.SystemPromptFile == "" &&
+		a.Mission == "" && a.MissionState == "" && a.MaxContinuations == 0 && a.RecapAfterMinutes == 0 &&
 		a.Steers.Suggest == nil && a.Steers.Permission == nil &&
-		!a.Steers.BashPrompt && !a.Steers.Skill && !a.Steers.Question && !a.Steers.TurnEnd
+		!a.Steers.BashPrompt && !a.Steers.Question && !a.Steers.TurnEnd
 }
 
 // Equal compares two configs by value, normalizing the tri-state permission
 // steer via PermissionOn (nil and &true are equal). Used for the /autopilot
-// panel's unsaved-edits check.
+// panel's unsaved-edits check, so MissionState — session state the panel never
+// sets — is left out.
 func (a AutoPilotSettings) Equal(b AutoPilotSettings) bool {
 	return a.Model == b.Model &&
+		a.ThinkingEffort == b.ThinkingEffort &&
 		a.SystemPrompt == b.SystemPrompt &&
 		a.SystemPromptFile == b.SystemPromptFile &&
 		a.Mission == b.Mission &&
 		a.MaxContinuations == b.MaxContinuations &&
+		resolvedRecapMinutes(a.RecapAfterMinutes) == resolvedRecapMinutes(b.RecapAfterMinutes) &&
 		a.Steers.SuggestOn() == b.Steers.SuggestOn() &&
 		a.Steers.PermissionOn() == b.Steers.PermissionOn() &&
 		a.Steers.BashPrompt == b.Steers.BashPrompt &&
-		a.Steers.Skill == b.Steers.Skill &&
 		a.Steers.Question == b.Steers.Question &&
 		a.Steers.TurnEnd == b.Steers.TurnEnd
 }
 
-// SelfLearnSettings configures self-learning. Both arms are triggered together
-// by the model (the Evolve tool); the per-arm fields are permission / store
-// settings only. See notes/active/l1-background-review.md §3.1.
-type SelfLearnSettings struct {
-	Memory SelfLearnMemory `json:"memory,omitempty"`
-	Skills SelfLearnSkills `json:"skills,omitempty"`
+// AutoSkillSettings configures background Auto Skill review. Memory is separate:
+// see Data.AutoMemory.
+type AutoSkillSettings struct {
+	Skills AutoSkillPermissions `json:"skills" yaml:"skills"`
 
 	// Strategy, when non-empty, replaces the built-in learning strategy in the
-	// reviewer prompt (edited via the /evolve Strategy entry) — it steers both
-	// the memory and skill sections. Empty ⇒ built-in.
-	Strategy string `json:"strategy,omitempty"`
+	// reviewer prompt (edited via /reflect). Empty ⇒ built-in.
+	Strategy string `json:"strategy,omitempty" yaml:"strategy,omitempty"`
 }
 
-// SelfLearnMaxMemoryKB is the upper bound on memory.maxKB and the default
-// when the config field is zero. It matches the injection cap
-// (autoMemoryByteCap = 25 KB) so the on-disk per-file cap can never exceed
-// what the loader would have to truncate — see §4.2 invariant.
-const SelfLearnMaxMemoryKB = 25
-
-// SelfLearnMemory controls memory-evolving. MaxKB is the on-disk cap per memory
-// file; lower values force more aggressive pruning. May not exceed
-// SelfLearnMaxMemoryKB.
-type SelfLearnMemory struct {
-	Enabled bool `json:"enabled,omitempty"`
-	MaxKB   int  `json:"maxKB,omitempty"` // 0 = SelfLearnMaxMemoryKB
-
-	// Path, when non-empty, overrides where the auto-memory store lives (the
-	// /evolve Memory storage-path editor). "~" expands to home; a relative path
-	// resolves against cwd. Empty ⇒ the project-partitioned default.
-	Path string `json:"path,omitempty"`
-}
-
-// SelfLearnSkills controls skill-evolving. Triggering is model-decided (the
-// Evolve tool); these fields only bound what a triggered review may do. The
-// review is scoped by skill use: a turn that used a skill weighs UPDATE /
-// DELETE of that skill, a skill-free turn weighs CREATE.
+// AutoSkillPermissions bounds what a background Auto Skill review may do when
+// Data.SkillUpdate is enabled. The review is scoped by skill use: a turn that
+// used a skill weighs UPDATE / DELETE of that skill, while a skill-free turn
+// with tool work weighs CREATE.
 //
-// There is no separate on/off toggle: skill-evolving is Active when at least
-// one action is allowed. Action gates are encoded as Deny* booleans so the
-// zero value is "allow" — the Go idiom of "zero value should be a sensible
-// default" — and an omitted field gets the permissive default. (The JSON
-// codecs below still read/write an explicit `enabled` marker for
+// There is no separate on/off toggle inside AutoSkillPermissions: it is Active
+// when at least one action is allowed. Action gates are encoded as Deny*
+// booleans so the zero value is "allow" — the Go idiom of "zero value should be
+// a sensible default" — and an omitted field gets the permissive default. (The
+// JSON codecs below still read/write an explicit `enabled` marker for
 // compatibility with the pre-permission schema.)
-type SelfLearnSkills struct {
+type AutoSkillPermissions struct {
 	// DenyCreate / DenyUpdate / DenyDelete gate the corresponding action on
 	// agent-created skills. Zero ⇒ allowed; set to true to disable that action.
-	// They bound what a model-triggered review may do to the skill set.
+	// They bound what an Auto Skill review may do to the skill set.
 	DenyCreate bool `json:"denyCreate,omitempty"`
 	DenyUpdate bool `json:"denyUpdate,omitempty"`
 	DenyDelete bool `json:"denyDelete,omitempty"`
 }
 
-// wireSkills is the JSON shape of SelfLearnSkills: the Deny* gates plus an
+// wireSkills is the JSON shape of AutoSkillPermissions: the Deny* gates plus an
 // explicit `enabled` marker retained for compatibility with the legacy
 // explicit-toggle schema (see the codec methods below).
 type wireSkills struct {
-	Enabled    bool `json:"enabled"`
-	DenyCreate bool `json:"denyCreate,omitempty"`
-	DenyUpdate bool `json:"denyUpdate,omitempty"`
-	DenyDelete bool `json:"denyDelete,omitempty"`
+	Enabled    bool `json:"enabled" yaml:"enabled"`
+	DenyCreate bool `json:"denyCreate,omitempty" yaml:"denyCreate,omitempty"`
+	DenyUpdate bool `json:"denyUpdate,omitempty" yaml:"denyUpdate,omitempty"`
+	DenyDelete bool `json:"denyDelete,omitempty" yaml:"denyDelete,omitempty"`
 }
 
 // MarshalJSON always writes the `enabled` marker. Before skill-evolving became
@@ -292,13 +356,17 @@ type wireSkills struct {
 // commonly persisted as an empty skills object; the explicit marker lets
 // UnmarshalJSON distinguish new permissive configurations from those legacy
 // opt-outs.
-func (s SelfLearnSkills) MarshalJSON() ([]byte, error) {
-	return json.Marshal(wireSkills{
+func (s AutoSkillPermissions) MarshalJSON() ([]byte, error) {
+	return json.Marshal(s.wire())
+}
+
+func (s AutoSkillPermissions) wire() wireSkills {
+	return wireSkills{
 		Enabled:    s.Active(),
 		DenyCreate: s.DenyCreate,
 		DenyUpdate: s.DenyUpdate,
 		DenyDelete: s.DenyDelete,
-	})
+	}
 }
 
 // UnmarshalJSON migrates the legacy explicit-toggle schema: a missing or false
@@ -306,12 +374,17 @@ func (s SelfLearnSkills) MarshalJSON() ([]byte, error) {
 // autonomous actions are denied. Files emitted by MarshalJSON always carry
 // enabled:true when any action is allowed, so the permission gates round-trip
 // exactly.
-func (s *SelfLearnSkills) UnmarshalJSON(data []byte) error {
+func (s *AutoSkillPermissions) UnmarshalJSON(data []byte) error {
 	var wire wireSkills
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
 	}
-	*s = SelfLearnSkills{
+	s.fromWire(wire)
+	return nil
+}
+
+func (s *AutoSkillPermissions) fromWire(wire wireSkills) {
+	*s = AutoSkillPermissions{
 		DenyCreate: wire.DenyCreate,
 		DenyUpdate: wire.DenyUpdate,
 		DenyDelete: wire.DenyDelete,
@@ -321,32 +394,23 @@ func (s *SelfLearnSkills) UnmarshalJSON(data []byte) error {
 		s.DenyUpdate = true
 		s.DenyDelete = true
 	}
-	return nil
 }
 
 // AllowCreate / AllowUpdate / AllowDelete report whether the named action
 // is permitted under the current configuration. These are the read paths
 // the runtime takes — settings.json stores Deny*.
-func (s SelfLearnSkills) AllowCreate() bool { return !s.DenyCreate }
-func (s SelfLearnSkills) AllowUpdate() bool { return !s.DenyUpdate }
-func (s SelfLearnSkills) AllowDelete() bool { return !s.DenyDelete }
+func (s AutoSkillPermissions) AllowCreate() bool { return !s.DenyCreate }
+func (s AutoSkillPermissions) AllowUpdate() bool { return !s.DenyUpdate }
+func (s AutoSkillPermissions) AllowDelete() bool { return !s.DenyDelete }
 
 // Active reports whether skill-evolving is on — i.e. at least one action is
 // allowed. This replaces the old explicit Enabled toggle (implicit enable).
-func (s SelfLearnSkills) Active() bool {
+func (s AutoSkillPermissions) Active() bool {
 	return s.AllowCreate() || s.AllowUpdate() || s.AllowDelete()
 }
 
-// ResolvedMaxKB returns the resolved MaxKB (default SelfLearnMaxMemoryKB if zero).
-func (m SelfLearnMemory) ResolvedMaxKB() int {
-	if m.MaxKB <= 0 {
-		return SelfLearnMaxMemoryKB
-	}
-	return m.MaxKB
-}
-
 // Validate enforces the cross-field invariants of §3.1: two illegal skill
-// boolean combinations are rejected, and memory.maxKB must lie in [0, 25].
+// boolean combinations are rejected.
 // Returns nil when the configuration is acceptable (including the all-zero
 // "feature off" case).
 //
@@ -354,13 +418,7 @@ func (m SelfLearnMemory) ResolvedMaxKB() int {
 // refine its own skills but never auto-delete them" is a legitimate
 // conservative config. Delete is already restricted to agent-created skills,
 // so opting out of it removes no safety.
-func (s SelfLearnSettings) Validate() error {
-	if s.Memory.MaxKB < 0 || s.Memory.MaxKB > SelfLearnMaxMemoryKB {
-		return fmt.Errorf(
-			"memory size must be between 1 and %d KB (got %d)",
-			SelfLearnMaxMemoryKB, s.Memory.MaxKB,
-		)
-	}
+func (s AutoSkillSettings) Validate() error {
 	if s.Skills.AllowCreate() && !s.Skills.AllowUpdate() {
 		return fmt.Errorf(
 			"\"Create new skills\" needs \"Update a skill\" — otherwise created skills could never be refined",
@@ -375,13 +433,61 @@ func (s *Data) ShowContextBar() bool {
 	return s != nil && s.ContextBar != nil && *s.ContextBar
 }
 
-// StartupMode is the operation mode a new session starts in: the mode the user
-// last left, falling back to the configured default permission mode.
+// ShowGitBar reports whether the optional repository status row is enabled.
+func (s *Data) ShowGitBar() bool {
+	return s != nil && s.GitBar != nil && *s.GitBar
+}
+
+// DefaultBashPreviewLines and MaxBashPreviewLines bound a shell row's output
+// preview; the cap keeps a row from crowding the screen.
+const (
+	DefaultBashPreviewLines = 3
+	MaxBashPreviewLines     = 20
+)
+
+// Agent preview limits are independent of shell output preview preferences.
+const (
+	DefaultAgentPreviewLines = 3
+	MaxAgentPreviewLines     = 20
+)
+
+// AgentPreviewLineCount resolves AgentPreviewLines, clamped to [0, MaxAgentPreviewLines].
+func (s *Data) AgentPreviewLineCount() int {
+	if s == nil || s.AgentPreviewLines == nil {
+		return DefaultAgentPreviewLines
+	}
+	return min(max(*s.AgentPreviewLines, 0), MaxAgentPreviewLines)
+}
+
+// BashPreviewLineCount resolves BashPreviewLines, clamped to [0, MaxBashPreviewLines].
+func (s *Data) BashPreviewLineCount() int {
+	if s == nil || s.BashPreviewLines == nil {
+		return DefaultBashPreviewLines
+	}
+	return min(max(*s.BashPreviewLines, 0), MaxBashPreviewLines)
+}
+
+// ThinkingDisplayMode resolves how reasoning is drawn, mapping an unset or
+// unrecognized value to DefaultThinkingDisplay so the render paths can compare
+// against the ThinkingDisplay* constants without a default case of their own.
+func (s *Data) ThinkingDisplayMode() string {
+	if s == nil {
+		return DefaultThinkingDisplay
+	}
+	switch s.ThinkingDisplay {
+	case ThinkingDisplayFull, ThinkingDisplayCollapsed, ThinkingDisplayHidden:
+		return s.ThinkingDisplay
+	default:
+		return DefaultThinkingDisplay
+	}
+}
+
+// StartupMode prefers the last-used mode, then the configured default, then YOLO.
 func (s *Data) StartupMode() string {
 	if s == nil {
 		return ""
 	}
-	return coalesce(s.LastOperationMode, s.Permissions.DefaultMode)
+	return cmp.Or(s.LastOperationMode, s.Permissions.DefaultMode, ModeBypassPermissions.PersistenceName())
 }
 
 // PermissionSettings defines permission rules for tool execution.
@@ -414,15 +520,16 @@ type HookCmd struct {
 	Once           bool              `json:"once,omitempty"`
 	Headers        map[string]string `json:"headers,omitempty"`
 	AllowedEnvVars []string          `json:"allowedEnvVars,omitempty"`
+	PluginRoot     string            `json:"-"` // Set by the plugin registry, not settings JSON.
 }
 
 // SessionPermissions tracks runtime permission state for the current session.
 //
-// It is shared across goroutines: the UI goroutine rewrites the posture when
-// the user cycles the operation mode, while the agent goroutine reads it on
+// It is shared across goroutines: the UI goroutine switches the active mode
+// when the user cycles modes (Shift+Tab), while the agent goroutine reads it on
 // every tool call. Mutations go through the methods below, which hold mu;
 // readers take a Snapshot rather than reading fields directly, so one decision
-// never straddles a posture change.
+// never straddles a mode switch.
 type SessionPermissions struct {
 	mu sync.RWMutex
 
@@ -434,11 +541,7 @@ type SessionPermissions struct {
 	AllowAllTasks   bool
 	AllowedTools    map[string]bool
 	AllowedPatterns map[string]bool
-	Denials         DenialTracking // Tracks denial frequency for fallback
 
-	// WorkingDirectories restricts Edit/Write operations to these directories.
-	// When non-empty, file edits outside these dirs prompt for confirmation
-	// (skipped in bypass mode). Set automatically when entering AutoAccept mode.
 	WorkingDirectories []string
 
 	// ShouldAvoidPrompts is set for headless/async subagents that cannot
@@ -476,48 +579,27 @@ func (sp *SessionPermissions) Snapshot() *SessionPermissions {
 		AllowAllTasks:      sp.AllowAllTasks,
 		AllowedTools:       maps.Clone(sp.AllowedTools),
 		AllowedPatterns:    maps.Clone(sp.AllowedPatterns),
-		Denials:            sp.Denials,
 		WorkingDirectories: slices.Clone(sp.WorkingDirectories),
 		ShouldAvoidPrompts: sp.ShouldAvoidPrompts,
 	}
 }
 
-// ResetPosture clears the blanket allowances and returns to Normal mode. One
-// critical section, so a reader never observes a half-cleared posture.
-func (sp *SessionPermissions) ResetPosture() {
+func (sp *SessionPermissions) SetMode(mode OperationMode) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	sp.AllowAllEdits = false
 	sp.AllowAllWrites = false
 	sp.AllowAllBash = false
 	sp.AllowAllSkills = false
-	sp.Mode = ModeNormal
-}
-
-// SetMode points the session at an operation mode without touching the
-// allowances layered on top of it.
-func (sp *SessionPermissions) SetMode(mode OperationMode) {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	sp.Mode = mode
 }
 
-// CurrentMode reads the active mode under the lock — Snapshot for callers that
-// only need the mode, without cloning the allowances.
+// CurrentMode reads the active mode under the lock — a lighter alternative to
+// Snapshot for callers that only need the mode.
 func (sp *SessionPermissions) CurrentMode() OperationMode {
 	sp.mu.RLock()
 	defer sp.mu.RUnlock()
 	return sp.Mode
-}
-
-// GrantEditPosture auto-approves edits and writes and trusts cwd, as one
-// atomic change — the accept-edits and auto-pilot posture.
-func (sp *SessionPermissions) GrantEditPosture(cwd string) {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	sp.AllowAllEdits = true
-	sp.AllowAllWrites = true
-	sp.addWorkingDirectoryLocked(cwd)
 }
 
 func (sp *SessionPermissions) AllowTool(toolName string) {
@@ -547,7 +629,7 @@ func (sp *SessionPermissions) IsToolAllowed(toolName string) bool {
 		return sp.AllowAllEdits
 	case "Write":
 		return sp.AllowAllWrites
-	case "Bash":
+	case "Bash", "PowerShell":
 		return sp.AllowAllBash
 	case "Skill":
 		return sp.AllowAllSkills
@@ -561,18 +643,8 @@ func (sp *SessionPermissions) IsToolAllowed(toolName string) bool {
 func (sp *SessionPermissions) AddWorkingDirectory(dir string) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	sp.addWorkingDirectoryLocked(dir)
-}
-
-// addWorkingDirectoryLocked is the body of AddWorkingDirectory for callers
-// that already hold mu (GrantEditPosture, which grants the directory and the
-// edit allowances together).
-func (sp *SessionPermissions) addWorkingDirectoryLocked(dir string) {
-	// Avoid duplicates
-	for _, d := range sp.WorkingDirectories {
-		if d == dir {
-			return
-		}
+	if slices.Contains(sp.WorkingDirectories, dir) {
+		return
 	}
 	sp.WorkingDirectories = append(sp.WorkingDirectories, dir)
 }
@@ -586,7 +658,7 @@ const (
 	ModeBypassPermissions               // "YOLO mode": allow all except deny rules and the root/home-removal circuit breaker
 	ModeDontAsk                         // convert ask → deny (never prompt)
 	ModeReadOnly                        // safe tools only; everything else denied (subagent explore)
-	ModeAutoPilot                       // auto-approve edits; delegate the rest to the review agent
+	ModeAutoPilot                       // auto-approve edits; delegate the rest to the judge
 )
 
 // allModes lists the modes that the user can cycle through with the mode toggle.
@@ -709,7 +781,7 @@ func InitForApp(cwd string) *Data {
 
 // mergeProviderPreferences reads external provider config files and merges
 // relevant preferences into Data. Currently reads searchProvider from
-// ~/.cube/providers.json (owned by the llm package) so that search config
+// ~/.san/providers.json (owned by the llm package) so that search config
 // is accessible via the unified Data struct.
 func mergeProviderPreferences(s *Data) {
 	if s.SearchProvider != "" {
@@ -731,68 +803,55 @@ func mergeProviderPreferences(s *Data) {
 	}
 }
 
-// Clone returns a deep copy of the Data.
+// Clone returns a deep copy of the Data. It copies the struct whole, so a new
+// scalar field needs nothing here; only reference fields — pointers, slices,
+// maps — get their own storage below.
 func (s *Data) Clone() *Data {
 	if s == nil {
 		return defaultData()
 	}
-	dst := NewData()
-	dst.Permissions.DefaultMode = s.Permissions.DefaultMode
-	dst.Permissions.Allow = append([]string(nil), s.Permissions.Allow...)
-	dst.Permissions.Deny = append([]string(nil), s.Permissions.Deny...)
-	dst.Permissions.Ask = append([]string(nil), s.Permissions.Ask...)
-	dst.Model = s.Model
-	dst.Theme = s.Theme
-	dst.SearchProvider = s.SearchProvider
-	dst.StreamFirstChunkTimeout = s.StreamFirstChunkTimeout
-	dst.StreamIdleTimeout = s.StreamIdleTimeout
-	dst.HookUITimeout = s.HookUITimeout
-	dst.Persona = s.Persona
-	dst.SelfLearn = s.SelfLearn // value-typed; shallow copy is correct
+	dst := *s
+	dst.Permissions.Allow = slices.Clone(s.Permissions.Allow)
+	dst.Permissions.Deny = slices.Clone(s.Permissions.Deny)
+	dst.Permissions.Ask = slices.Clone(s.Permissions.Ask)
 	dst.AutoPilot = s.AutoPilot.Clone()
-	dst.LastOperationMode = s.LastOperationMode
-	if s.AllowBypass != nil {
-		v := *s.AllowBypass
-		dst.AllowBypass = &v
-	}
-	if s.ContextBar != nil {
-		v := *s.ContextBar
-		dst.ContextBar = &v
-	}
-	for k, v := range s.Env {
-		dst.Env[k] = v
-	}
-	for k, v := range s.EnabledPlugins {
-		dst.EnabledPlugins[k] = v
-	}
-	for k, v := range s.DisabledTools {
-		dst.DisabledTools[k] = v
-	}
+	dst.AllowBypass = clonePtr(s.AllowBypass)
+	dst.AutoUpdate = clonePtr(s.AutoUpdate)
+	dst.AutoMemory = clonePtr(s.AutoMemory)
+	dst.MemoryUpdate = clonePtr(s.MemoryUpdate)
+	dst.SkillUpdate = clonePtr(s.SkillUpdate)
+	dst.Compaction = cloneCompactionPolicy(s.Compaction)
+	dst.ContextBar = clonePtr(s.ContextBar)
+	dst.GitBar = clonePtr(s.GitBar)
+	dst.BashPreviewLines = clonePtr(s.BashPreviewLines)
+	dst.AgentPreviewLines = clonePtr(s.AgentPreviewLines)
+	empty := NewData() // the maps are never nil on a clone
+	dst.Env, dst.EnabledPlugins, dst.DisabledTools, dst.Hooks = empty.Env, empty.EnabledPlugins, empty.DisabledTools, empty.Hooks
+	maps.Copy(dst.Env, s.Env)
+	maps.Copy(dst.EnabledPlugins, s.EnabledPlugins)
+	maps.Copy(dst.DisabledTools, s.DisabledTools)
 	for event, hooks := range s.Hooks {
 		clonedHooks := make([]Hook, len(hooks))
 		for i, hook := range hooks {
 			clonedHooks[i].Matcher = hook.Matcher
 			clonedHooks[i].Hooks = make([]HookCmd, len(hook.Hooks))
 			for j, cmd := range hook.Hooks {
-				clonedHooks[i].Hooks[j] = HookCmd{
-					Type:           cmd.Type,
-					Command:        cmd.Command,
-					Prompt:         cmd.Prompt,
-					URL:            cmd.URL,
-					If:             cmd.If,
-					Shell:          cmd.Shell,
-					Model:          cmd.Model,
-					Async:          cmd.Async,
-					AsyncRewake:    cmd.AsyncRewake,
-					Timeout:        cmd.Timeout,
-					StatusMessage:  cmd.StatusMessage,
-					Once:           cmd.Once,
-					Headers:        maps.Clone(cmd.Headers),
-					AllowedEnvVars: append([]string(nil), cmd.AllowedEnvVars...),
-				}
+				// Value copy, so a new HookCmd field cannot be forgotten here;
+				// only the reference fields need their own storage.
+				cmd.Headers = maps.Clone(cmd.Headers)
+				cmd.AllowedEnvVars = slices.Clone(cmd.AllowedEnvVars)
+				clonedHooks[i].Hooks[j] = cmd
 			}
 		}
 		dst.Hooks[event] = clonedHooks
 	}
-	return dst
+	return &dst
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }

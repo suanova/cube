@@ -3,44 +3,84 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>文档 — Cube</title>
-<meta name="description" content="Cube 文档：快速开始、指南、概念、参考和架构。">
-<meta property="og:title" content="文档 — Cube">
+<meta name="theme-color" content="#f6f5f1">
+<title>文档 — Cube 开源终端 AI Coding Agent</title>
+<meta name="description" content="Cube 文档中心：快速开始、技能与插件编写指南、核心概念、斜杠命令、配置项、架构设计与基准测试。">
+<link rel="canonical" href="https://genai-io.github.io/san/docs.zh.html">
+<link rel="alternate" hreflang="en" href="https://genai-io.github.io/san/docs.html">
+<link rel="alternate" hreflang="zh-Hans" href="https://genai-io.github.io/san/docs.zh.html">
+<link rel="alternate" hreflang="x-default" href="https://genai-io.github.io/san/docs.html">
+<link rel="alternate" type="application/rss+xml" title="Cube 功能博客（中文）" href="https://genai-io.github.io/san/feed.zh.xml">
+<meta property="og:site_name" content="Cube">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:locale:alternate" content="en_US">
+<meta property="og:title" content="文档 — Cube 开源终端 AI Coding Agent">
 <meta property="og:description" content="Cube 的快速开始、指南、概念、参考和架构文档。">
 <meta property="og:type" content="website">
-<meta property="og:url" content="https://genai-io.github.io/san/docs.zh.html">
-<meta property="og:image" content="https://genai-io.github.io/san/san.png">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90' font-family='monospace'>%E2%9C%A6</text></svg>">
 <link rel="stylesheet" href="style.css">
+<script src="site.js" defer></script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "CollectionPage",
+  "name": "Cube 文档",
+  "description": "Cube 的快速开始、编写指南、核心概念、命令与配置、架构设计与运维文档。",
+  "url": "https://genai-io.github.io/san/docs.zh.html",
+  "inLanguage": "zh-Hans",
+  "isPartOf": {
+    "@type": "WebSite",
+    "name": "Cube",
+    "url": "https://genai-io.github.io/san/index.zh.html"
+  },
+  "breadcrumb": {
+    "@type": "BreadcrumbList",
+    "itemListElement": [
+      {
+        "@type": "ListItem",
+        "position": 1,
+        "name": "Cube",
+        "item": "https://genai-io.github.io/san/index.zh.html"
+      },
+      {
+        "@type": "ListItem",
+        "position": 2,
+        "name": "文档",
+        "item": "https://genai-io.github.io/san/docs.zh.html"
+      }
+    ]
+  }
+}
+</script>
 </head>
 <body>
+<a class="skip-link" href="#top">跳到正文</a>
 
-<nav id="nav">
+<nav id="nav" aria-label="主导航">
   <div class="wrap">
-    <span class="logo"><a href="index.zh.html">&lt; SAN <span class="spark">✦</span> /&gt;</a></span>
-    <button class="nav-toggle" aria-label="切换菜单" aria-expanded="false" onclick="toggleNav(this)">≡</button>
+    <span class="logo"><a href="index.zh.html"><img class="logo-mark" src="logo.svg" alt="" width="28" height="25"><span class="wordmark">Cube<span class="spark">✦</span></span></a></span>
+    <button class="nav-toggle" aria-label="切换菜单" aria-controls="nav-links" aria-expanded="false">菜单</button>
     <div class="nav-links" id="nav-links">
-      <a href="index.zh.html#why">为什么</a>
-      <a href="index.zh.html#benchmark">基准</a>
-      <a href="index.zh.html#community">社区</a>
+      <a href="index.zh.html#why">为什么选 Cube</a>
+      <a href="models.zh.html">支持模型</a>
+      <a href="vs-claude-code.zh.html">对比 Claude Code</a>
+      <a href="blog.zh.html">博客</a>
       <span class="nav-sep" aria-hidden="true"></span>
-      <a href="intro.html">介绍</a>
-      <a href="getting-started.zh.html">开始</a>
-      <a href="docs.zh.html">文档</a>
+      <a href="getting-started.zh.html">快速开始</a>
+      <a href="docs.zh.html" aria-current="page">文档</a>
       <span class="lang-switch">
-        <button class="lang-btn" id="lang-btn" aria-haspopup="listbox" aria-expanded="false">
-          <span id="lang-label"></span>
-          <svg class="lang-arrow" width="8" height="6" viewBox="0 0 8 6"><path d="M0 0l4 6 4-6" fill="currentColor"/></svg>
-        </button>
-        <div class="lang-menu" id="lang-menu" role="listbox"></div>
+        <button class="lang-btn" id="lang-btn" aria-controls="lang-menu" aria-expanded="false"><span id="lang-label">中文</span><span aria-hidden="true">⌄</span></button>
+        <div class="lang-menu" id="lang-menu"><a href="docs.html" lang="en" hreflang="en">EN</a><a href="docs.zh.html" lang="zh" hreflang="zh">中文</a></div>
       </span>
-      <a class="nav-cta" href="https://github.com/suanova/cube">★ GitHub</a>
+      <a class="nav-cta" href="https://github.com/suanova/cube">GitHub</a>
     </div>
   </div>
 </nav>
 
+<main id="top">
 <header class="page-hero">
   <div class="wrap">
+    <span class="kicker">参考手册 / 02</span>
     <h1>文档</h1>
     <p>从第一个提示词到内部原理，应有尽有。</p>
   </div>
@@ -51,60 +91,63 @@
     <div class="grid">
 
       <div class="card doc-card">
-        <h3>从这里开始</h3>
+        <h2>从这里开始</h2>
         <ul>
           <li><a href="getting-started.zh.html">开始</a></li>
-          <li><a href="https://github.com/suanova/cube/blob/main/docs/architecture.md">架构概览</a></li>
+          <li><a href="models.zh.html">支持的模型与提供商</a></li>
+          <li><a href="vs-claude-code.zh.html">Cube 对比 Claude Code</a></li>
+          <li><a href="https://github.com/suanova/cube/blob/main/docs/features.zh.md">按功能浏览</a></li>
+          <li><a href="https://github.com/suanova/cube/blob/main/docs/blogs/index.md">上游 San 功能博客</a></li>
+          <li><a href="https://github.com/suanova/cube/blob/main/docs/concepts/architecture.md">架构概览</a></li>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/operations/development.md">本地开发</a></li>
         </ul>
       </div>
 
       <div class="card doc-card">
-        <h3>指南</h3>
+        <h2>指南</h2>
         <ul>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/guides/writing-a-skill.md">编写技能</a></li>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/guides/writing-a-subagent.md">编写子智能体</a></li>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/guides/writing-a-plugin.md">编写插件</a></li>
-          <li><a href="https://github.com/suanova/cube/blob/main/docs/guides/explore-mode.md">探索模式</a></li>
         </ul>
       </div>
 
       <div class="card doc-card">
-        <h3>概念</h3>
+        <h2>概念</h2>
         <ul>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/concepts/persona.md">角色</a></li>
-          <li><a href="https://github.com/suanova/cube/blob/main/docs/concepts/harness-channels.md">通信通道与身份</a></li>
+          <li><a href="https://github.com/suanova/cube/blob/main/docs/concepts/context-management.md#request-layout">模型请求结构</a></li>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/concepts/permission-model.md">权限模型</a></li>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/concepts/extension-model.md">扩展模型</a></li>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/concepts/data-flow.md">数据流</a></li>
-          <li><a href="https://github.com/suanova/cube/blob/main/docs/concepts/compaction.md">上下文压缩</a></li>
+          <li><a href="https://github.com/suanova/cube/blob/main/docs/concepts/context-management.md#compaction-and-resume">上下文压缩与恢复</a></li>
         </ul>
       </div>
 
       <div class="card doc-card">
-        <h3>参考</h3>
+        <h2>命令与设置</h2>
         <ul>
-          <li><a href="https://github.com/suanova/cube/blob/main/docs/reference/slash-commands.md">斜杠命令</a></li>
-          <li><a href="https://github.com/suanova/cube/blob/main/docs/reference/configuration.md">配置</a></li>
-          <li><a href="https://github.com/suanova/cube/blob/main/docs/reference/package-map.md">包映射</a></li>
-          <li><a href="https://github.com/suanova/cube/blob/main/docs/reference/token-limits.md">Token 限制</a></li>
-          <li><a href="https://github.com/suanova/cube/blob/main/docs/reference/cost-tracking.md">成本追踪</a></li>
+          <li><a href="https://github.com/suanova/cube/blob/main/docs/guides/slash-commands.md">斜杠命令</a></li>
+          <li><a href="https://github.com/suanova/cube/blob/main/docs/guides/configuration.md">配置</a></li>
+          <li><a href="https://github.com/suanova/cube/blob/main/docs/concepts/token-limits.md">Token 限制</a></li>
         </ul>
       </div>
 
       <div class="card doc-card">
-        <h3>架构与包</h3>
+        <h2>架构与包</h2>
         <ul>
-          <li><a href="https://github.com/suanova/cube/blob/main/docs/architecture.md">架构</a></li>
+          <li><a href="https://github.com/suanova/cube/blob/main/docs/concepts/architecture.md">架构</a></li>
+          <li><a href="https://github.com/suanova/cube/blob/main/docs/packages/package-map.md">包映射</a></li>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/packages/index.md">包索引</a></li>
-          <li><a href="https://github.com/suanova/cube/blob/main/docs/reference/dependency-rules.md">依赖规则</a></li>
+          <li><a href="https://github.com/suanova/cube/blob/main/docs/operations/dependency-rules.md">依赖规则</a></li>
         </ul>
       </div>
 
       <div class="card doc-card">
-        <h3>运维</h3>
+        <h2>运维</h2>
         <ul>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/operations/testing.md">测试</a></li>
+          <li><a href="https://github.com/suanova/cube/blob/main/docs/operations/cost-tracking.md">测试用量与费用统计</a></li>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/operations/benchmark.md">基准测试</a></li>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/operations/release.md">发布</a></li>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/operations/troubleshooting.md">故障排除</a></li>
@@ -124,64 +167,20 @@
   </div>
 </section>
 
+</main>
 <footer>
   <div class="wrap">
-    <span>© <span id="year"></span> Cube · Apache 2.0</span>
+    <span>© <span id="year">2026</span> Cube · Apache 2.0</span>
     <span>
       <a href="https://github.com/suanova/cube">GitHub</a> ·
       <a href="docs.zh.html">文档</a> ·
+      <a href="blog.zh.html">博客</a> ·
+      <a href="models.zh.html">支持模型</a> ·
+      <a href="vs-claude-code.zh.html">对比 Claude Code</a> ·
+      <a href="feed.zh.xml">RSS</a> ·
       <a href="https://github.com/suanova/cube/blob/main/CONTRIBUTING.md">贡献指南</a>
     </span>
   </div>
 </footer>
-
-<script>
-  document.getElementById('year').innerText = new Date().getFullYear();
-
-  function toggleNav(btn) {
-    const nav = document.getElementById('nav');
-    const open = nav.classList.toggle('open');
-    btn.setAttribute('aria-expanded', open);
-  }
-  document.querySelectorAll('#nav-links a').forEach(a =>
-    a.addEventListener('click', () => document.getElementById('nav').classList.remove('open')));
-  const nav = document.getElementById('nav');
-  const onScroll = () => nav.classList.toggle('scrolled', window.scrollY > 8);
-  onScroll();
-  window.addEventListener('scroll', onScroll, { passive: true });
-  // Language switcher — custom dropdown
-  (function() {
-    const LANGS = { en: { label: 'EN', ext: '.html' }, zh: { label: '中文', ext: '.zh.html' } };
-    const PAGES = new Set(['index', 'getting-started', 'docs']);
-    const page = location.pathname.split('/').pop() || 'index.html';
-    const base = PAGES.has(page.replace(/\.[a-z]{2}\.html$/, '').replace(/\.html$/, ''))
-      ? page.replace(/\.[a-z]{2}\.html$/, '').replace(/\.html$/, '') : 'index';
-    const m = page.match(/\.([a-z]{2})\.html$/);
-    const cur = m ? m[1] : 'en';
-    const label = document.getElementById('lang-label');
-    const menu = document.getElementById('lang-menu');
-    const btn = document.getElementById('lang-btn');
-    if (!label || !menu || !btn) return;
-    label.textContent = LANGS[cur].label;
-    Object.entries(LANGS).forEach(([code, lang]) => {
-      const opt = document.createElement('button');
-      opt.textContent = lang.label;
-      opt.dataset.code = code;
-      if (code === cur) opt.classList.add('active');
-      opt.addEventListener('click', function () { location.href = base + LANGS[this.dataset.code].ext; });
-      menu.appendChild(opt);
-    });
-    btn.addEventListener('click', function (e) {
-      e.stopPropagation();
-      const open = this.getAttribute('aria-expanded') === 'true';
-      this.setAttribute('aria-expanded', !open);
-      menu.classList.toggle('open');
-    });
-    document.addEventListener('click', function () {
-      menu.classList.remove('open');
-      btn.setAttribute('aria-expanded', 'false');
-    });
-  })();
-</script>
 </body>
 </html>

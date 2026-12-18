@@ -2,15 +2,16 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/genai-io/san/internal/core"
 	"github.com/genai-io/san/internal/tool"
 	"github.com/genai-io/san/internal/tool/perm"
 	"github.com/genai-io/san/internal/tool/toolresult"
+	sdkagent "github.com/genai-io/sdk-go/pkg/agent"
 )
-
-const backgroundLaunchSuffix = "\n\nThe agent is working in the background. You will be notified automatically when it completes.\nBriefly tell the user what you launched and end your response. Do not generate any other text — agent results will arrive in a subsequent message."
 
 // AgentTool spawns subagents to handle complex tasks.
 // It implements PermissionAwareTool to require user confirmation.
@@ -23,9 +24,11 @@ func NewAgentTool() *AgentTool {
 	return &AgentTool{}
 }
 
-func (t *AgentTool) Name() string        { return "Agent" }
-func (t *AgentTool) Description() string { return "Launch a subagent to handle complex tasks" }
-func (t *AgentTool) Icon() string        { return tool.IconAgent }
+func (t *AgentTool) Name() string { return "Agent" }
+func (t *AgentTool) Description() string {
+	return "Delegate an independently scoped task to a separate conversation"
+}
+func (t *AgentTool) Icon() string { return tool.IconAgent }
 
 // RequiresPermission returns true - Agent always requires permission
 func (t *AgentTool) RequiresPermission() bool {
@@ -52,9 +55,11 @@ func (t *AgentTool) PreparePermission(ctx context.Context, params map[string]any
 	}
 
 	runBackground := tool.GetBool(params, "run_in_background")
-	requestModel := tool.GetString(params, "model")
+	if err := validateAgentParams(params); err != nil {
+		return nil, err
+	}
 
-	mode, err := parseAndValidateRequestMode(params)
+	allowTools, denyTools, err := parseAgentTools(params)
 	if err != nil {
 		return nil, err
 	}
@@ -64,29 +69,33 @@ func (t *AgentTool) PreparePermission(ctx context.Context, params map[string]any
 		return nil, fmt.Errorf("agent executor not configured")
 	}
 
-	// Resolve the agent definition and carry the exact config into execution so a
-	// registry reload while approval is pending cannot change what was approved.
-	config, resolvedConfig, ok := t.executor.ResolveAgentSelection(agentName)
-	if !ok {
-		return nil, fmt.Errorf("unknown or disabled agent: %s", agentName)
+	resume, _ := params["_continuation"].(continuationApproval)
+	if resume.TaskID != "" {
+		runBackground = true
 	}
-	params["_resolvedAgentConfig"] = resolvedConfig
 
+	config, err := t.approvalConfig(agentName, allowTools, denyTools, resume, params)
+	if err != nil {
+		return nil, err
+	}
 	// Determine effective model for permission display.
-	effectiveModel := requestModel
-	if effectiveModel == "" && config.Model != "" && config.Model != "inherit" {
-		effectiveModel = config.Model
+	effectiveModel := config.Model
+	if effectiveModel == "inherit" {
+		effectiveModel = ""
 	}
 	if effectiveModel == "" {
-		effectiveModel = t.executor.GetParentModelID()
+		effectiveModel = t.executor.ParentModelID()
 	}
 	if effectiveModel == "" {
 		effectiveModel = "inherit"
 	}
 
 	// Build description
-	displayName := displayAgentLabel(config.Name, mode)
+	displayName := displayAgentLabel(config.Name)
 	desc := fmt.Sprintf("Spawn %s agent: %s", displayName, description)
+	if resume.TaskID != "" {
+		desc = fmt.Sprintf("Continue %s agent task %s in its original session: %s", displayName, resume.TaskID, description)
+	}
 	if runBackground {
 		desc += " (background)"
 	}
@@ -96,10 +105,10 @@ func (t *AgentTool) PreparePermission(ctx context.Context, params map[string]any
 		ToolName:    t.Name(),
 		Description: desc,
 		AgentMeta: &perm.AgentMetadata{
-			AgentName:      config.Name,
+			AgentName:      displayName,
 			Description:    config.Description,
 			Model:          effectiveModel,
-			PermissionMode: effectivePermissionMode(mode, config),
+			PermissionMode: config.PermissionMode,
 			Tools:          config.Tools,
 			Prompt:         prompt,
 			Background:     runBackground,
@@ -107,24 +116,42 @@ func (t *AgentTool) PreparePermission(ctx context.Context, params map[string]any
 	}, nil
 }
 
-// effectivePermissionMode returns the mode the run will actually use — the
-// request's mode override when present, the agent config's mode otherwise —
-// so the permission dialog shows what the user is approving.
-func effectivePermissionMode(mode string, config tool.AgentConfigInfo) string {
-	if mode != "" && mode != "default" {
-		return mode
+// approvalConfig shows the original policy on continuation. For a new worker,
+// execution must receive the same policy the user was asked to approve.
+func (t *AgentTool) approvalConfig(name string, allowTools, denyTools []string, resume continuationApproval, params map[string]any) (tool.AgentConfigInfo, error) {
+	policy, ok := t.executor.(interface {
+		ContinuationConfig(string) (tool.AgentConfigInfo, error)
+		PrepareAgentTools(tool.AgentExecRequest) ([]string, any, error)
+	})
+	if !ok {
+		return tool.AgentConfigInfo{}, fmt.Errorf("executor cannot bind worker policy for approval")
 	}
-	return config.PermissionMode
+	if resume.TaskID != "" {
+		return policy.ContinuationConfig(resume.TaskID)
+	}
+	info, definition, ok := t.executor.ResolveAgentSelection(name)
+	if !ok {
+		return info, fmt.Errorf("unknown or disabled agent: %s", name)
+	}
+	names, pinned, err := policy.PrepareAgentTools(tool.AgentExecRequest{Agent: name, AllowTools: allowTools, DenyTools: denyTools, ResolvedAgentConfig: definition})
+	if err == nil {
+		info.Tools = names
+		params["_resolvedAgentConfig"] = pinned
+	}
+	return info, err
 }
 
-func parseAndValidateRequestMode(params map[string]any) (string, error) {
-	mode := tool.GetString(params, "mode")
-	switch mode {
-	case "", "default", "explore", "edit":
-		return mode, nil
-	default:
-		return "", fmt.Errorf("invalid agent mode %q: must be explore, edit, or default", mode)
+// Reject removed selectors rather than silently widening an old read-only request.
+func validateAgentParams(params map[string]any) error {
+	if _, exists := params["resume_task_id"]; exists {
+		return fmt.Errorf("Agent creates new sessions; use SendMessage with the existing task ID for follow-up work")
 	}
+	for _, field := range []string{"mode", "model"} {
+		if _, exists := params[field]; exists {
+			return fmt.Errorf("Agent does not accept %q; worker configuration comes from session settings or its definition", field)
+		}
+	}
+	return nil
 }
 
 // ExecuteApproved executes the agent after user approval
@@ -152,8 +179,11 @@ func (t *AgentTool) execute(ctx context.Context, params map[string]any, cwd stri
 
 	description := tool.GetString(params, "description")
 	runBackground := tool.GetBool(params, "run_in_background")
-	model := tool.GetString(params, "model")
-	mode, err := parseAndValidateRequestMode(params)
+	if err := validateAgentParams(params); err != nil {
+		return toolresult.NewErrorResult(t.Name(), err.Error())
+	}
+
+	allowTools, denyTools, err := parseAgentTools(params)
 	if err != nil {
 		return toolresult.NewErrorResult(t.Name(), err.Error())
 	}
@@ -175,19 +205,22 @@ func (t *AgentTool) execute(ctx context.Context, params map[string]any, cwd stri
 	}
 
 	resolvedAgentConfig, _ := params["_resolvedAgentConfig"]
-	// Build request — subagents always start with fresh context. Parent agent
-	// is responsible for putting all needed background into Prompt.
+	// New work receives a self-contained brief.
 	req := tool.AgentExecRequest{
+		AllowTools:          allowTools,
+		DenyTools:           denyTools,
+		ParentToolCallID:    core.ToolCallIDFromContext(ctx),
 		Agent:               agentName,
 		ResolvedAgentConfig: resolvedAgentConfig,
 		Prompt:              prompt,
 		Description:         description,
 		Background:          runBackground,
-		Model:               model,
 		MaxSteps:            maxSteps,
-		Mode:                mode,
-		OnActivity:          onActivity,
-		OnQuestion:          onQuestion,
+		OnIdentity: func(identity toolresult.AgentIdentity) {
+			sdkagent.Report(ctx, sdkagent.Result{Details: toolresult.AgentDetails{Identity: identity}})
+		},
+		OnActivity: onActivity,
+		OnQuestion: onQuestion,
 	}
 
 	// Handle background execution
@@ -197,11 +230,12 @@ func (t *AgentTool) execute(ctx context.Context, params map[string]any, cwd stri
 			return toolresult.NewErrorResult(t.Name(), fmt.Sprintf("failed to start background agent: %v", err))
 		}
 
+		output := fmt.Sprintf("Agent started in background.\nTask ID: %s\nDescription: %s", taskInfo.TaskID, description)
 		duration := time.Since(start)
 		return toolresult.ToolResult{
 			Success: true,
-			Output: fmt.Sprintf("Agent started in background.\nTask ID: %s\nAgent: %s\nDescription: %s"+backgroundLaunchSuffix,
-				taskInfo.TaskID, displayAgentLabel(agentName, mode), description),
+			Details: toolresult.AgentDetails{TaskID: taskInfo.TaskID, Identity: taskInfo.Identity},
+			Output:  output + tool.BackgroundLaunchSuffix,
 			HookResponse: map[string]any{
 				"backgroundTask": map[string]any{
 					"taskId":      taskInfo.TaskID,
@@ -214,7 +248,7 @@ func (t *AgentTool) execute(ctx context.Context, params map[string]any, cwd stri
 			Metadata: toolresult.ResultMetadata{
 				Title:    t.Name(),
 				Icon:     t.Icon(),
-				Subtitle: fmt.Sprintf("[background] %s: %s", displayAgentLabel(agentName, mode), taskInfo.TaskID),
+				Subtitle: fmt.Sprintf("[background] %s: %s", displayAgentLabel(agentName), taskInfo.TaskID),
 				Duration: duration,
 			},
 		}
@@ -222,55 +256,57 @@ func (t *AgentTool) execute(ctx context.Context, params map[string]any, cwd stri
 
 	// Foreground execution
 	result, err := t.executor.Run(ctx, req)
-	if err != nil {
+	if err != nil && result == nil {
 		return toolresult.NewErrorResult(t.Name(), fmt.Sprintf("agent execution failed: %v", err))
+	}
+	if result == nil {
+		return toolresult.NewErrorResult(t.Name(), "agent returned no result")
+	}
+	if err != nil {
+		result.Success = false
+		if result.Error == "" {
+			result.Error = err.Error()
+		}
 	}
 
 	duration := time.Since(start)
 
-	displayName := displayAgentLabel(agentName, mode)
-	if !result.Success {
-		hookResponse := buildAgentHookResponse(result, agentName, prompt)
-		return toolresult.ToolResult{
-			Success:      false,
-			Output:       result.Content,
-			Error:        result.Error,
-			HookResponse: hookResponse,
-			Metadata: toolresult.ResultMetadata{
-				Title:    t.Name(),
-				Icon:     t.Icon(),
-				Subtitle: fmt.Sprintf("%s: failed", displayName),
-				Duration: duration,
-			},
-		}
+	displayName := displayAgentLabel(agentName)
+	agentDuration := result.Duration
+	if agentDuration == 0 {
+		agentDuration = duration
 	}
-
-	hookResponse := buildAgentHookResponse(result, agentName, prompt)
+	status := "finished"
+	if !result.Success {
+		status = "failed"
+	}
 	return toolresult.ToolResult{
-		Success:      true,
-		Output:       formatForegroundAgentResult(displayName, result, duration),
-		HookResponse: hookResponse,
+		Success:      result.Success,
+		Output:       formatForegroundAgentResult(result),
+		Error:        result.Error,
+		HookResponse: buildAgentHookResponse(result, agentName, prompt),
+		Details: toolresult.AgentDetails{
+			Response: &result.Content,
+			Identity: result.Identity,
+			Model:    result.Model, ToolUses: result.ToolUses,
+			InputTokens: result.TotalInputTokens, OutputTokens: result.TotalOutputTokens,
+			Duration: agentDuration, Activity: result.Activity, Error: result.Error,
+			Stopped: errors.Is(err, context.Canceled),
+		},
 		Metadata: toolresult.ResultMetadata{
 			Title:    t.Name(),
 			Icon:     t.Icon(),
-			Subtitle: fmt.Sprintf("%s: done (%d steps)", displayName, result.StepCount),
+			Subtitle: fmt.Sprintf("%s: %s (%d steps)", displayName, status, result.StepCount),
 			Duration: duration,
 		},
 	}
 }
 
-func displayAgentLabel(name, mode string) string {
+func displayAgentLabel(name string) string {
 	if name != "" {
 		return name
 	}
-	switch mode {
-	case "explore":
-		return "Explorer"
-	case "edit":
-		return "Editor"
-	default:
-		return "General"
-	}
+	return "Agent"
 }
 
 // buildAgentHookResponse creates a structured response for PostToolUse hooks.

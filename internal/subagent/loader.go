@@ -3,12 +3,13 @@ package subagent
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
-	"github.com/genai-io/san/internal/confdir"
-	"github.com/genai-io/san/internal/log"
-	"github.com/genai-io/san/internal/markdown"
+	"github.com/genai-io/san/internal/infra/confdir"
+	"github.com/genai-io/san/internal/infra/log"
+	"github.com/genai-io/san/internal/infra/markdown"
 	"go.uber.org/zap"
 	"gopkg.in/yaml.v3"
 )
@@ -48,11 +49,21 @@ func ClearPluginAgentPaths() {
 	additionalAgentPaths = nil
 }
 
+// Load creates an independent catalog without consulting global plugin paths.
+func Load(cwd string, plugins []PluginAgentPath) (*Registry, error) {
+	r := NewRegistry()
+	if err := r.InitStores(cwd); err != nil {
+		return nil, err
+	}
+	r.loadAgents(cwd, plugins)
+	return r, nil
+}
+
 // LoadAgents loads agent definitions from standard locations.
 // Note: .claude/plugins/ loading is removed - plugins are handled by the plugin system.
 // Priority when the same agent name appears in several locations:
-//  1. .cube/agents/*.md (project level, preferred)
-//  2. ~/.cube/agents/*.md (user level, preferred)
+//  1. .san/agents/*.md (project level, preferred)
+//  2. ~/.san/agents/*.md (user level, preferred)
 //  3. .claude/agents/*.md (project level, Claude Code compatible)
 //  4. ~/.claude/agents/*.md (user level, Claude Code compatible)
 //  5. Plugin agent paths
@@ -60,6 +71,16 @@ func ClearPluginAgentPaths() {
 // Registry.Register overwrites by name, so sources load lowest-priority
 // first — the highest-priority definition lands last and wins.
 func LoadAgents(cwd string) {
+	additionalAgentPathsMu.Lock()
+	plugins := make([]PluginAgentPath, len(additionalAgentPaths))
+	for i, p := range additionalAgentPaths {
+		plugins[i] = PluginAgentPath{Path: p.path, Namespace: p.namespace}
+	}
+	additionalAgentPathsMu.Unlock()
+	defaultRegistry.loadAgents(cwd, plugins)
+}
+
+func (r *Registry) loadAgents(cwd string, plugins []PluginAgentPath) {
 	homeDir, _ := os.UserHomeDir()
 
 	priorityOrdered := []agentSearchPath{
@@ -68,19 +89,16 @@ func LoadAgents(cwd string) {
 		{path: filepath.Join(cwd, ".claude", "agents")},
 		{path: filepath.Join(homeDir, ".claude", "agents")},
 	}
-	additionalAgentPathsMu.Lock()
-	priorityOrdered = append(priorityOrdered, additionalAgentPaths...)
-	additionalAgentPathsMu.Unlock()
-
-	for i := len(priorityOrdered) - 1; i >= 0; i-- {
-		sp := priorityOrdered[i]
-		loadAgentsFromDirWithNamespace(sp.path, sp.namespace)
+	for _, p := range plugins {
+		priorityOrdered = append(priorityOrdered, agentSearchPath{path: p.Path, namespace: p.Namespace})
+	}
+	for _, sp := range slices.Backward(priorityOrdered) {
+		r.loadDir(sp.path, sp.namespace)
 	}
 }
 
-// loadAgentsFromDirWithNamespace loads agents with an optional namespace prefix.
-// The path can be either a directory (scanned for .md files) or a direct file path.
-func loadAgentsFromDirWithNamespace(path string, namespace string) {
+// loadDir accepts a directory of .md files or a direct file path.
+func (r *Registry) loadDir(path string, namespace string) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return
@@ -89,7 +107,7 @@ func loadAgentsFromDirWithNamespace(path string, namespace string) {
 	// If path is a file, load it directly
 	if !info.IsDir() {
 		if strings.HasSuffix(path, ".md") {
-			loadAgentFromFileWithNamespace(path, namespace)
+			r.loadFile(path, namespace)
 		}
 		return
 	}
@@ -111,12 +129,11 @@ func loadAgentsFromDirWithNamespace(path string, namespace string) {
 		}
 
 		filePath := filepath.Join(path, name)
-		loadAgentFromFileWithNamespace(filePath, namespace)
+		r.loadFile(filePath, namespace)
 	}
 }
 
-// loadAgentFromFileWithNamespace loads an agent with optional namespace.
-func loadAgentFromFileWithNamespace(filePath string, namespace string) {
+func (r *Registry) loadFile(filePath string, namespace string) {
 	config, err := parseAgentFile(filePath)
 	if err != nil {
 		log.Logger().Debug("Failed to parse agent file",
@@ -131,7 +148,7 @@ func loadAgentFromFileWithNamespace(filePath string, namespace string) {
 			config.Source = "plugin"
 		}
 
-		defaultRegistry.Register(config)
+		r.Register(config)
 		log.Logger().Info("Loaded agent",
 			zap.String("name", config.Name),
 			zap.String("source", filePath))

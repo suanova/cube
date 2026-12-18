@@ -42,19 +42,22 @@ const (
 	// ScopeClaudeUser is ~/.claude/skills/ (lowest priority, Claude compatibility)
 	ScopeClaudeUser SkillScope = iota
 
-	// ScopeUserPlugin is ~/.cube/plugins/*/skills/ (User plugins)
+	// ScopeUserPlugin is ~/.san/plugins/*/skills/ (User plugins)
 	ScopeUserPlugin
 
-	// ScopeUser is ~/.cube/skills/ (Cube user level)
+	// ScopeUser is ~/.san/skills/ (San user level)
 	ScopeUser
 
 	// ScopeClaudeProject is .claude/skills/ (Claude project compatibility)
 	ScopeClaudeProject
 
-	// ScopeProjectPlugin is .cube/plugins/*/skills/ (Project plugins)
+	// ScopeAgentsProject is .agents/skills/ (shared project skills)
+	ScopeAgentsProject
+
+	// ScopeProjectPlugin is .san/plugins/*/skills/ (Project plugins)
 	ScopeProjectPlugin
 
-	// ScopeProject is .cube/skills/ (Cube project level, highest priority)
+	// ScopeProject is .san/skills/ (San project level, highest priority)
 	ScopeProject
 
 	// ScopePersona is the selected persona's skills/ — loaded in-memory at the
@@ -73,6 +76,8 @@ func (s SkillScope) String() string {
 		return "user"
 	case ScopeClaudeProject:
 		return "claude-project"
+	case ScopeAgentsProject:
+		return "agents-project"
 	case ScopeProjectPlugin:
 		return "project-plugin"
 	case ScopeProject:
@@ -127,9 +132,9 @@ func (s *Skill) IsActive() bool {
 	return s.State == StateActive
 }
 
-// GetInstructions returns the full skill instructions, reading from disk each time.
+// Instructions returns the full skill instructions, reading from disk each time.
 // This ensures modifications to SKILL.md files are immediately reflected.
-func (s *Skill) GetInstructions() string {
+func (s *Skill) Instructions() string {
 	if s.FilePath == "" {
 		return ""
 	}

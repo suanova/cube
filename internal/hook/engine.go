@@ -2,13 +2,14 @@ package hook
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
 
 	"go.uber.org/zap"
 
-	"github.com/genai-io/san/internal/log"
+	"github.com/genai-io/san/internal/infra/log"
 	"github.com/genai-io/san/internal/setting"
 )
 
@@ -17,8 +18,75 @@ import (
 // the implementation owns provider construction and streaming details.
 type LLMCompleter func(ctx context.Context, systemPrompt, userMessage, model string) (string, error)
 
+// LLMCompletion hands model output and its durable terminal handoff to the engine.
+type LLMCompletion struct {
+	Text   string
+	Finish func(context.Context, HookFiredAudit) error
+}
+type RecordedLLMCompleter func(context.Context, string, string, string) (LLMCompletion, error)
+
+// RecordingError marks a durability failure which must never fail open.
+type RecordingError struct{ Err error }
+
+func (e *RecordingError) Error() string { return "hook recording: " + e.Err.Error() }
+func (e *RecordingError) Unwrap() error { return e.Err }
+
+type completionSnapshot struct {
+	recorded    RecordedLLMCompleter
+	recorder    func(context.Context, HookFiredAudit) error
+	legacy      LLMCompleter
+	model       string
+	sessionID   string
+	transcript  string
+	cwd         string
+	permission  string
+	settings    *setting.Data
+	envProvider func(context.Context) []string
+}
+type completionSnapshotKey struct{}
+
+func (e *Engine) completionContext(ctx context.Context) context.Context {
+	e.mu.RLock()
+	s := completionSnapshot{recorded: e.recordedCompleter, recorder: e.completionRecorder,
+		legacy: e.llmCompleter, model: e.hookModel, sessionID: e.sessionID,
+		transcript: e.transcriptPath, cwd: e.cwd, permission: e.permissionMode, settings: e.settings, envProvider: e.envProvider}
+	e.mu.RUnlock()
+	return context.WithValue(ctx, completionSnapshotKey{}, s)
+}
+func (e *Engine) SetRecordedLLMCompleter(fn RecordedLLMCompleter, model string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.recordedCompleter = fn
+	e.hookModel = model
+}
+
+// SetCompletionRecorder records terminal facts when no model-owned finisher exists.
+func (e *Engine) SetCompletionRecorder(fn func(context.Context, HookFiredAudit) error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.completionRecorder = fn
+}
+func finishCompletion(ctx context.Context, r HookOutcome, a HookFiredAudit) HookOutcome {
+	finish := r.finish
+	if finish == nil {
+		s, _ := ctx.Value(completionSnapshotKey{}).(completionSnapshot)
+		finish = s.recorder
+	}
+	if finish != nil {
+		if err := finish(context.WithoutCancel(ctx), a); err != nil {
+			r.Error = errors.Join(r.Error, &RecordingError{Err: err})
+			r.ShouldContinue = false
+		}
+	}
+	var recording *RecordingError
+	if errors.As(r.Error, &recording) {
+		r.ShouldContinue = false
+	}
+	return r
+}
+
 // HookFiredAudit is the payload delivered to AuditCallback after every hook
-// invocation. The session recorder uses this to write one hook.fired
+// invocation. The session writer uses this to write one hook.fired
 // transcript record per invocation.
 type HookFiredAudit struct {
 	Event    string // hook EventType as a string
@@ -45,23 +113,30 @@ type Engine struct {
 	transcriptPath string
 	permissionMode string
 
-	promptCallback PromptCallback
-	llmCompleter   LLMCompleter
-	hookModel      string
-	httpClient     *http.Client
-	asyncCallback  AsyncHookCallback
-	auditCallback  AuditCallback
-	envProvider    func(context.Context) []string
+	recordedCompleter  RecordedLLMCompleter
+	completionRecorder func(context.Context, HookFiredAudit) error
+	llmCompleter       LLMCompleter
+	hookModel          string
+	httpClient         *http.Client
+	asyncCallback      AsyncHookCallback
+	auditCallback      AuditCallback
+	envProvider        func(context.Context) []string
 
-	mu         sync.RWMutex
-	store      *hookStore
-	status     *statusTracker
-	detachedWg sync.WaitGroup // tracks fire-and-forget goroutines
+	mu             sync.RWMutex
+	store          *hookStore
+	status         *statusTracker
+	detachedWg     sync.WaitGroup // tracks fire-and-forget goroutines
+	detachedMu     sync.Mutex
+	detachedCtx    context.Context
+	detachedCancel context.CancelFunc
+	closed         bool
 }
 
 // NewEngine creates a new hook execution engine.
 func NewEngine(settings *setting.Data, sessionID, cwd, transcriptPath string) *Engine {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Engine{
+		detachedCtx: ctx, detachedCancel: cancel,
 		settings:       settings,
 		sessionID:      sessionID,
 		cwd:            cwd,
@@ -96,18 +171,14 @@ func (e *Engine) SetPermissionMode(mode string) {
 	e.permissionMode = mode
 }
 
-// SetPromptCallback sets the callback for bidirectional prompt exchanges.
-func (e *Engine) SetPromptCallback(cb PromptCallback) {
+// SetSession re-points hook input (session_id, transcript_path, and the
+// SESSION_ID env) at the session the app now runs — a resume, fork, or
+// /resume replaces the one the engine was built with.
+func (e *Engine) SetSession(sessionID, transcriptPath string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	e.promptCallback = cb
-}
-
-// SetTranscriptPath updates the transcript path after engine creation.
-func (e *Engine) SetTranscriptPath(path string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.transcriptPath = path
+	e.sessionID = sessionID
+	e.transcriptPath = transcriptPath
 }
 
 // SetCwd updates the working directory used for hook input and subprocess execution.
@@ -168,8 +239,24 @@ func (e *Engine) AddRuntimeFunctionHook(event EventType, matcher string, hook Fu
 
 // Execute runs all matching hooks for an event synchronously.
 func (e *Engine) Execute(ctx context.Context, event EventType, input HookInput) HookOutcome {
+	return e.Prepare(event, input)(ctx)
+}
+
+// Prepare captures one invocation's hooks, model, input ownership and recording
+// callbacks before the caller queues work. Later reconfiguration cannot retarget it.
+func (e *Engine) Prepare(event EventType, input HookInput) func(context.Context) HookOutcome {
+	captured := e.completionContext(context.Background())
+	snapshot := captured.Value(completionSnapshotKey{}).(completionSnapshot)
+	hooks := e.getMatchingHooks(event, &input, &snapshot)
+	return func(ctx context.Context) HookOutcome {
+		ctx = context.WithValue(ctx, completionSnapshotKey{}, snapshot)
+		return e.execute(ctx, event, input, hooks)
+	}
+}
+
+func (e *Engine) execute(ctx context.Context, event EventType, input HookInput, hooks []matchedHook) HookOutcome {
 	outcome := HookOutcome{ShouldContinue: true}
-	hooks := e.getMatchingHooks(event, &input)
+	snapshot := ctx.Value(completionSnapshotKey{}).(completionSnapshot)
 	if len(hooks) == 0 {
 		return outcome
 	}
@@ -177,11 +264,10 @@ func (e *Engine) Execute(ctx context.Context, event EventType, input HookInput) 
 	for _, hook := range hooks {
 		if hook.Command != nil && (hook.Command.Async || hook.Command.AsyncRewake) {
 			hookCopy, inputCopy := hook, input
-			e.detachedWg.Add(1)
-			go func() {
-				defer e.detachedWg.Done()
-				e.executeDetachedHook(context.Background(), hookCopy, inputCopy)
-			}()
+			detachedCtx := context.WithValue(e.detachedCtx, completionSnapshotKey{}, snapshot)
+			e.launchDetached(func() {
+				e.executeDetachedHook(detachedCtx, hookCopy, inputCopy)
+			})
 			// Emit at launch; the detached goroutine re-emits with the real
 			// outcome when it finishes. Two records make the lifecycle visible.
 			e.audit(HookFiredAudit{
@@ -202,14 +288,20 @@ func (e *Engine) Execute(ctx context.Context, event EventType, input HookInput) 
 			zap.Duration("duration", duration),
 			zap.Bool("error", result.Error != nil),
 		)
-		e.audit(HookFiredAudit{
+		audit := HookFiredAudit{
 			Event:    string(event),
 			Source:   matchedHookIdentity(hook),
 			Matcher:  hook.Matcher,
 			Outcome:  outcomeOf(result),
 			Reason:   reasonOf(result),
 			Duration: duration,
-		})
+		}
+		e.audit(audit)
+		result = finishCompletion(ctx, result, audit)
+		var recording *RecordingError
+		if errors.As(result.Error, &recording) {
+			return result
+		}
 		if result.Error != nil {
 			log.Logger().Warn("hook execution failed",
 				zap.String("event", string(event)),
@@ -240,7 +332,7 @@ func outcomeOf(r HookOutcome) string {
 
 // Package-local mirrors of transcript.HookOutcome* so the hook package
 // doesn't import the transcript package. The two sides are joined by an
-// audit consumer (session.Recorder) that does the final mapping.
+// audit consumer (session.Session) that does the final mapping.
 const (
 	outcomeRan     = "ran"
 	outcomeBlocked = "blocked"
@@ -261,14 +353,33 @@ func reasonOf(r HookOutcome) string {
 
 // ExecuteAsync runs all matching hooks asynchronously (fire-and-forget).
 func (e *Engine) ExecuteAsync(event EventType, input HookInput) {
-	hooks := e.getMatchingHooks(event, &input)
+	detachedCtx := e.completionContext(e.detachedCtx)
+	snapshot := detachedCtx.Value(completionSnapshotKey{}).(completionSnapshot)
+	hooks := e.getMatchingHooks(event, &input, &snapshot)
 	for _, hook := range hooks {
 		hookCopy, inputCopy := hook, input
-		e.detachedWg.Add(1)
-		go func() {
-			defer e.detachedWg.Done()
-			e.executeDetachedHook(context.Background(), hookCopy, inputCopy)
-		}()
+		e.launchDetached(func() {
+			e.executeDetachedHook(detachedCtx, hookCopy, inputCopy)
+		})
+	}
+}
+
+// Shutdown stops detached admission, cancels pending work, and joins completion
+// callbacks (including audit). Owners must stop synchronous callers first and
+// keep writers alive until this returns. Function hooks must honor cancellation.
+func (e *Engine) Shutdown() {
+	e.detachedMu.Lock()
+	e.closed = true
+	e.detachedCancel()
+	e.detachedMu.Unlock()
+	e.detachedWg.Wait()
+}
+
+func (e *Engine) launchDetached(fn func()) {
+	e.detachedMu.Lock()
+	defer e.detachedMu.Unlock()
+	if !e.closed {
+		e.detachedWg.Go(fn)
 	}
 }
 

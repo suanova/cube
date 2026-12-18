@@ -5,37 +5,38 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/genai-io/san/internal/confdir"
+	"github.com/genai-io/san/internal/infra/confdir"
 )
 
 // IsPersonaFile reports whether path points inside a user- or project-level
-// persona directory (any file under <root>/.cube/personas/<name>/, or the
-// legacy <root>/.san/personas/<name>/). Used to trigger a registry reload
-// when a persona file is edited.
+// persona directory under .cube or .san. Used to
+// trigger a registry reload when a persona file is edited.
 func IsPersonaFile(cwd, path string) bool {
 	if path == "" {
 		return false
 	}
 	// Cheap substring guard before paying for filepath.Abs/UserHomeDir.
-	slash := filepath.ToSlash(path)
+	slash := "/" + filepath.ToSlash(path)
 	if !strings.Contains(slash, "/"+confdir.Name+"/personas/") &&
 		!strings.Contains(slash, "/"+confdir.LegacyName+"/personas/") {
 		return false
 	}
-	return withinAny(path, scopeDirs(cwd, "personas"))
+	return withinAny(path, scopeDirs(cwd))
 }
 
-// scopeDirs returns the user- and project-level <sub> directories, covering
-// both the canonical .cube and legacy .san locations.
-func scopeDirs(cwd, sub string) []string {
+func personasDir(root string) string { return filepath.Join(confdir.Dir(root), "personas") }
+
+func personaRoots(root string) []string {
+	return []string{filepath.Join(root, confdir.Name, "personas"), filepath.Join(root, confdir.LegacyName, "personas")}
+}
+
+func scopeDirs(cwd string) []string {
 	var out []string
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		out = append(out, filepath.Join(home, confdir.Name, sub))
-		out = append(out, filepath.Join(home, confdir.LegacyName, sub))
+		out = append(out, personaRoots(home)...)
 	}
 	if cwd != "" {
-		out = append(out, filepath.Join(cwd, confdir.Name, sub))
-		out = append(out, filepath.Join(cwd, confdir.LegacyName, sub))
+		out = append(out, personaRoots(cwd)...)
 	}
 	return out
 }

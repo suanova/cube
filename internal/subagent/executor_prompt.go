@@ -4,47 +4,56 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/genai-io/san/internal/core"
 	"github.com/genai-io/san/internal/core/system"
 	"github.com/genai-io/san/internal/skill"
-	"github.com/genai-io/san/internal/todo"
 	"github.com/genai-io/san/internal/tool"
 )
 
-func effectiveToolConstraints(config *AgentConfig, permMode PermissionMode) []string {
-	constraints := config.AllowTools.ConstrainedDisplayNames()
-	if NormalizePermissionMode(string(permMode)) != PermissionExplore ||
-		(config.AllowTools != nil && !config.AllowTools.HasName(tool.ToolBash)) {
-		return constraints
-	}
-
-	filtered := make([]string, 0, len(constraints)+1)
-	for _, constraint := range constraints {
-		if !strings.HasPrefix(constraint, tool.ToolBash+"(") {
-			filtered = append(filtered, constraint)
+func effectiveToolConstraints(config *AgentConfig, permMode PermissionMode, schemas []core.ToolSchema) []string {
+	var constraints []string
+	for _, schema := range schemas {
+		if NormalizePermissionMode(string(permMode)) == PermissionExplore && tool.IsShellTool(schema.Name) {
+			constraints = append(constraints, schema.Name+" limited to commands classified as read-only")
+			continue
+		}
+		if NormalizePermissionMode(string(permMode)) == PermissionAcceptEdits && tool.IsShellTool(schema.Name) {
+			constraints = append(constraints, schema.Name+" limited to read-only commands unless explicitly allowed; tests/build require an explicit allowed command or parent validation. Tool availability is not execution approval. Do not retry denied commands; report the exact command and ask the parent to validate.")
+		}
+		for _, rule := range config.AllowTools {
+			if rule.Pattern != "" && rule.names(schema.Name) {
+				constraints = append(constraints, rule.Rule())
+			}
 		}
 	}
-	return append(filtered, "Bash limited to commands classified as read-only")
+	return constraints
 }
 
+// SetSkillResolver binds preloaded skills to the same owner as runtime Skill calls.
+// A configured resolver returning an empty body never falls back to global skills.
+func (e *Executor) SetSkillResolver(resolve func(string) string) { e.resolveSkill = resolve }
+
 // buildBrief renders the SubagentBrief consumed by system.WithSubagentIdentity.
-// It bundles the agent's charter (name, description, mode, tool pattern
-// constraints) plus the AGENT.md body and any preloaded skills, all of which
-// land in the subagent's identity slot — there is no separate "assignment"
-// section anymore.
+// It bundles the charter and preloaded skills. buildAgent adds the constraints
+// and reading guidance after resolving the tools actually offered to this run.
 func (e *Executor) buildBrief(config *AgentConfig, permMode PermissionMode) system.SubagentBrief {
 	custom := strings.TrimSpace(config.GetSystemPrompt())
 
 	// Preloaded skills are static configuration on AgentConfig.Skills. We
 	// inline their bodies into CustomPrompt so they sit in the identity slot
 	// — they are part of "who this agent is", not a runtime invocation.
-	if len(config.Skills) > 0 && skill.DefaultIfInit() != nil {
+	resolve := e.resolveSkill
+	if resolve == nil && skill.DefaultIfInit() != nil {
+		resolve = skill.Default().SkillInvocationPrompt
+	}
+	if len(config.Skills) > 0 && resolve != nil {
 		var sb strings.Builder
 		if custom != "" {
 			sb.WriteString(custom)
 			sb.WriteString("\n\n")
 		}
 		for _, name := range config.Skills {
-			body := skill.Default().GetSkillInvocationPrompt(name)
+			body := resolve(name)
 			if body != "" {
 				sb.WriteString(body)
 				sb.WriteString("\n\n")
@@ -54,11 +63,10 @@ func (e *Executor) buildBrief(config *AgentConfig, permMode PermissionMode) syst
 	}
 
 	return system.SubagentBrief{
-		AgentName:       config.Name,
-		Description:     config.Description,
-		Mode:            string(permMode),
-		ToolConstraints: effectiveToolConstraints(config, permMode),
-		CustomPrompt:    custom,
+		AgentName:    config.Name,
+		Description:  config.Description,
+		Mode:         string(permMode),
+		CustomPrompt: custom,
 	}
 }
 
@@ -68,25 +76,31 @@ var toolActivityParams = map[string]string{
 	"Write":      "file_path",
 	"Edit":       "file_path",
 	"Bash":       "command",
+	"PowerShell": "command",
 	"WebFetch":   "url",
 	"WebSearch":  "query",
-	"TaskCreate": "subject",
-	"TaskUpdate": "taskId",
-	"TaskGet":    "taskId",
 }
 
-// formatToolActivity creates an activity line for a tool call in ToolName(args) format.
-func formatToolActivity(toolName string, params map[string]any) string {
+const defaultToolActivityMaxChars = 512
+
+func formatToolActivityLimit(toolName string, params map[string]any, maxChars int) string {
 	if toolName == "Agent" {
-		if label := formatAgentActivity(params); label != "" {
+		if label := formatAgentActivity(params, maxChars); label != "" {
 			return label
 		}
 		return toolName
 	}
 
-	// Task tools: show "TaskXxx(#id subject)" by looking up subject from store
-	if label := formatTaskToolActivity(toolName, params); label != "" {
-		return label
+	if toolName == tool.ToolSendMessage {
+		to := strings.Join(strings.Fields(tool.GetString(params, "to")), " ")
+		if to == "" {
+			return toolName
+		}
+		label := "To " + to
+		if subject := strings.Join(strings.Fields(tool.GetString(params, "subject")), " "); subject != "" {
+			label += ": " + subject
+		}
+		return truncateToolActivity(label, maxChars)
 	}
 
 	paramKey, ok := toolActivityParams[toolName]
@@ -99,69 +113,36 @@ func formatToolActivity(toolName string, params map[string]any) string {
 		return fmt.Sprintf("%s()", toolName)
 	}
 
-	if len(value) > 60 {
-		value = value[:57] + "..."
-	}
-
-	return fmt.Sprintf("%s(%s)", toolName, value)
+	value = strings.Join(strings.Fields(value), " ")
+	return fmt.Sprintf("%s(%s)", toolName, truncateToolActivity(value, maxChars))
 }
 
-// formatTaskToolActivity formats task tool calls with "#id subject" display.
-func formatTaskToolActivity(toolName string, params map[string]any) string {
-	switch toolName {
-	case "TaskCreate":
-		subject, _ := params["subject"].(string)
-		if subject == "" {
-			return ""
-		}
-		if len(subject) > 50 {
-			subject = subject[:47] + "..."
-		}
-		return fmt.Sprintf("TaskCreate(%s)", subject)
-
-	case "TaskUpdate", "TaskGet":
-		taskID, _ := params["taskId"].(string)
-		if taskID == "" {
-			return ""
-		}
-		subject := ""
-		if t, ok := todo.Default().Get(taskID); ok {
-			subject = t.Subject
-		}
-		if subject != "" {
-			if len(subject) > 40 {
-				subject = subject[:37] + "..."
-			}
-			return fmt.Sprintf("%s(#%s %s)", toolName, taskID, subject)
-		}
-		return fmt.Sprintf("%s(#%s)", toolName, taskID)
-
-	default:
-		return ""
+func truncateToolActivity(value string, maxChars int) string {
+	if maxChars <= 0 {
+		maxChars = defaultToolActivityMaxChars
 	}
+	if text := []rune(value); len(text) > maxChars {
+		return string(text[:maxChars-1]) + "…"
+	}
+	return value
 }
 
-func formatAgentActivity(params map[string]any) string {
+func formatAgentActivity(params map[string]any, maxChars int) string {
 	requestedName, _ := params["name"].(string)
 	agentName := requestedName
-	mode, _ := params["mode"].(string)
 	desc, _ := params["description"].(string)
+	desc = strings.Join(strings.Fields(desc), " ")
 	if desc == "" {
 		desc, _ = params["prompt"].(string)
-		if len(desc) > 40 {
-			desc = desc[:37] + "..."
-		}
+		desc = strings.Join(strings.Fields(desc), " ")
 	}
+	desc = truncateToolActivity(desc, maxChars)
 
-	agentName = displayAgentName(agentName, PermissionMode(mode))
+	agentName = displayAgentName(agentName)
 	if desc == "" {
 		return fmt.Sprintf("Agent - %s", agentName)
 	}
 	return fmt.Sprintf("Agent - %s: %s", agentName, desc)
-}
-
-func (e *Executor) displayNameFor(config *AgentConfig, req tool.AgentExecRequest) string {
-	return displayAgentName(config.Name, e.requestPermissionMode(config, req))
 }
 
 func (e *Executor) requestPermissionMode(config *AgentConfig, req tool.AgentExecRequest) PermissionMode {
@@ -183,24 +164,9 @@ func (e *Executor) requestPermissionMode(config *AgentConfig, req tool.AgentExec
 	}
 }
 
-func displayAgentName(name string, mode PermissionMode) string {
+func displayAgentName(name string) string {
 	if strings.TrimSpace(name) == "" {
-		switch NormalizePermissionMode(string(mode)) {
-		case PermissionExplore, PermissionDontAsk:
-			return "Explorer"
-		case PermissionAcceptEdits, PermissionAuto:
-			return "Editor"
-		case PermissionBypass:
-			return "Bypass"
-		}
-		switch strings.ToLower(strings.TrimSpace(name)) {
-		case "explore", "explorer":
-			return "Explorer"
-		case "editor":
-			return "Editor"
-		default:
-			return "General"
-		}
+		return "Agent"
 	}
 	return shortAgentName(name)
 }
@@ -236,7 +202,7 @@ func displayPermissionMode(mode PermissionMode) string {
 	case PermissionAcceptEdits:
 		return "Accept Edits"
 	case PermissionBypass:
-		return "Bypass"
+		return "YOLO"
 	case PermissionDontAsk:
 		return "Don't Ask"
 	case PermissionAuto:

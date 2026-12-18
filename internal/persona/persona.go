@@ -13,8 +13,8 @@
 //	  settings.json   (optional) description + skill states + agent allow-list + config overlay
 //
 // Personas live under:
-//   - ~/.cube/personas/<name>/   (user level)
-//   - .cube/personas/<name>/     (project level — overrides user)
+//   - ~/.san/personas/<name>/   (user level)
+//   - .san/personas/<name>/     (project level — overrides user)
 //
 // The "default" persona is virtual: it represents San's built-in prompt with
 // no skills and no overlay, and has no directory.
@@ -29,6 +29,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"github.com/genai-io/san/internal/infra/confdir"
+	"github.com/genai-io/san/internal/skill"
 )
 
 // DefaultName is the reserved name of the virtual built-in persona. An empty
@@ -40,8 +43,8 @@ type Scope int
 
 const (
 	ScopeBuiltin Scope = iota // virtual default persona
-	ScopeUser                 // ~/.cube/personas/
-	ScopeProject              // .cube/personas/  (overrides user)
+	ScopeUser                 // ~/.san/personas/
+	ScopeProject              // .san/personas/  (overrides user)
 )
 
 // Persona is one persona bundle parsed from disk.
@@ -75,7 +78,7 @@ func (p Persona) IsBuiltin() bool { return p.Scope == ScopeBuiltin }
 func DefaultPersona() *Persona {
 	return &Persona{
 		Name:        DefaultName,
-		Description: "Built-in San persona — software engineering generalist",
+		Description: "Built-in Cube persona — software engineering generalist",
 		Scope:       ScopeBuiltin,
 	}
 }
@@ -133,28 +136,15 @@ func skillDirs(root string) []string {
 	}
 	var out []string
 	for _, e := range entries {
-		if !e.IsDir() {
+		if !confdir.ResolvesToDir(root, e) {
 			continue
 		}
 		sub := filepath.Join(root, e.Name())
-		if hasSkillFile(sub) {
+		if skill.FindSkillFile(sub) != "" {
 			out = append(out, sub)
 		}
 	}
 	return out
-}
-
-func hasSkillFile(dir string) bool {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		if !e.IsDir() && strings.EqualFold(e.Name(), "SKILL.md") {
-			return true
-		}
-	}
-	return false
 }
 
 // sortPersonas orders personas for stable display: default first, then

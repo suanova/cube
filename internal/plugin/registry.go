@@ -2,15 +2,17 @@ package plugin
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 
-	"github.com/genai-io/san/internal/atomicfile"
-	"github.com/genai-io/san/internal/confdir"
+	"github.com/genai-io/san/internal/hook"
+	"github.com/genai-io/san/internal/infra/atomicfile"
+	"github.com/genai-io/san/internal/infra/confdir"
+	"github.com/genai-io/san/internal/setting"
 )
 
 // Registry manages all loaded plugins.
@@ -36,39 +38,40 @@ func (r *Registry) Load(ctx context.Context, cwd string) error {
 	r.cwd = cwd
 	r.plugins = make(map[string]*Plugin)
 
-	// Load enabled plugins from settings
-	enabledPlugins, err := r.loadEnabledPlugins(cwd)
-	if err != nil {
-		// Non-fatal error, continue with empty enabled list
-		enabledPlugins = make(map[string]bool)
+	// An untrusted folder's plugins wait for trust: a plugin carries hooks and
+	// MCP servers.
+	scopes := []Scope{ScopeUser}
+	if setting.IsWorkspaceTrusted(cwd) {
+		scopes = append(scopes, ScopeProject, ScopeLocal)
+	}
+
+	// Settings apply the same trust rules to enabledPlugins.
+	enabledPlugins := map[string]bool{}
+	if s, err := setting.LoadForCwd(cwd); err == nil {
+		enabledPlugins = s.EnabledPlugins
 	}
 
 	// Load plugins from each scope in deterministic precedence order.
 	// Later scopes override earlier ones when the same plugin key exists.
-	dirsByScope := GetPluginDirs(cwd)
-	for _, scope := range []Scope{ScopeUser, ScopeProject, ScopeLocal} {
-		dirs := dirsByScope[scope]
-		for _, dir := range dirs {
-			plugins, err := LoadPluginsFromDir(dir, scope, "")
-			if err != nil {
-				continue
+	for _, scope := range scopes {
+		plugins, err := LoadPluginsFromDir(scopeDir(cwd, scope), scope, "")
+		if err != nil {
+			continue
+		}
+		for _, p := range plugins {
+			key := p.FullName()
+			if enabled, ok := enabledPlugins[key]; ok {
+				p.Enabled = enabled
+			} else {
+				// Default: user plugins enabled, others disabled
+				p.Enabled = scope == ScopeUser
 			}
-			for _, p := range plugins {
-				key := p.FullName()
-				// Check if enabled
-				if enabled, ok := enabledPlugins[key]; ok {
-					p.Enabled = enabled
-				} else {
-					// Default: user plugins enabled, others disabled
-					p.Enabled = scope == ScopeUser
-				}
-				r.plugins[key] = p
-			}
+			r.plugins[key] = p
 		}
 	}
 
 	// Load from installed_plugins.json files
-	for _, scope := range []Scope{ScopeUser, ScopeProject, ScopeLocal} {
+	for _, scope := range scopes {
 		installedFile := GetInstalledPluginsFile(cwd, scope)
 		plugins, err := LoadInstalledPlugins(installedFile, scope)
 		if err != nil {
@@ -95,40 +98,6 @@ func (r *Registry) Load(ctx context.Context, cwd string) error {
 
 	r.loaded = true
 	return nil
-}
-
-// loadEnabledPlugins loads enabled plugin settings from all config sources.
-func (r *Registry) loadEnabledPlugins(cwd string) (map[string]bool, error) {
-	result := make(map[string]bool)
-	homeDir, _ := os.UserHomeDir()
-
-	// Load from each settings file in priority order
-	settingsFiles := []string{
-		filepath.Join(homeDir, ".claude", "settings.json"),
-		filepath.Join(confdir.Dir(homeDir), "settings.json"),
-		filepath.Join(cwd, ".claude", "settings.json"),
-		filepath.Join(confdir.Dir(cwd), "settings.json"),
-		filepath.Join(cwd, ".claude", "settings.local.json"),
-		filepath.Join(confdir.Dir(cwd), "settings.local.json"),
-	}
-
-	for _, f := range settingsFiles {
-		data, err := os.ReadFile(f)
-		if err != nil {
-			continue
-		}
-		var settings struct {
-			EnabledPlugins map[string]bool `json:"enabledPlugins"`
-		}
-		if err := json.Unmarshal(data, &settings); err != nil {
-			continue
-		}
-		for k, v := range settings.EnabledPlugins {
-			result[k] = v
-		}
-	}
-
-	return result, nil
 }
 
 // snapshotLocked copies a plugin for a caller to read outside the lock.
@@ -196,8 +165,8 @@ func (r *Registry) List() []*Plugin {
 	return plugins
 }
 
-// GetEnabled returns all enabled plugins.
-func (r *Registry) GetEnabled() []*Plugin {
+// ListEnabled returns all enabled plugins.
+func (r *Registry) ListEnabled() []*Plugin {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
@@ -254,20 +223,22 @@ func (r *Registry) saveEnabledState(name string, enabled bool, scope Scope) erro
 	case ScopeProject:
 		settingsPath = filepath.Join(confdir.Dir(r.cwd), "settings.json")
 	case ScopeLocal:
-		settingsPath = filepath.Join(confdir.Dir(r.cwd), "settings.local.json")
+		settingsPath = filepath.Join(confdir.LocalDir(r.cwd), "settings.local.json")
 	default:
 		settingsPath = filepath.Join(confdir.Dir(homeDir), "settings.json")
 	}
 
-	// Ensure directory exists
-	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o755); err != nil {
+	if err := atomicfile.WithWriteLock(settingsPath, func() error { return writePluginEnabled(settingsPath, name, enabled) }); err != nil {
 		return err
 	}
+	hook.FireConfigChange(scopeConfigSource(scope), settingsPath)
+	return nil
+}
 
-	// Load existing settings
+func writePluginEnabled(settingsPath, name string, enabled bool) error {
 	var settings map[string]any
-	if data, err := os.ReadFile(settingsPath); err == nil {
-		json.Unmarshal(data, &settings)
+	if err := atomicfile.ReadJSON(settingsPath, &settings); err != nil {
+		return err
 	}
 	if settings == nil {
 		settings = make(map[string]any)
@@ -281,12 +252,7 @@ func (r *Registry) saveEnabledState(name string, enabled bool, scope Scope) erro
 	enabledPlugins[name] = enabled
 	settings["enabledPlugins"] = enabledPlugins
 
-	// Write back
-	if err := atomicfile.WriteJSON(settingsPath, settings, 0o644); err != nil {
-		return err
-	}
-	fireConfigChanged(scopeConfigSource(scope), settingsPath)
-	return nil
+	return atomicfile.WriteJSON(settingsPath, settings, 0o644)
 }
 
 func scopeConfigSource(scope Scope) string {
@@ -352,72 +318,20 @@ func (r *Registry) EnabledCount() int {
 	return count
 }
 
-// GetByScope returns plugins filtered by scope.
-func (r *Registry) GetByScope(scope Scope) []*Plugin {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	var result []*Plugin
-	for _, p := range r.plugins {
-		if p.Scope == scope {
-			result = append(result, snapshotLocked(p))
-		}
-	}
-	return result
-}
-
-// GetAllMCPServers returns all MCP server configs from enabled plugins.
-func (r *Registry) GetAllMCPServers() map[string]MCPServerConfig {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	result := make(map[string]MCPServerConfig)
-	for _, p := range r.plugins {
-		if !p.Enabled || p.Components.MCP == nil {
-			continue
-		}
-		for name, config := range p.Components.MCP {
-			// Namespace the server name
-			key := p.Name() + ":" + name
-			result[key] = config
-		}
-	}
-	return result
-}
-
-// GetAllLSPServers returns all LSP server configs from enabled plugins.
-func (r *Registry) GetAllLSPServers() map[string]LSPServerConfig {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	result := make(map[string]LSPServerConfig)
-	for _, p := range r.plugins {
-		if !p.Enabled || p.Components.LSP == nil {
-			continue
-		}
-		for name, config := range p.Components.LSP {
-			result[name] = config
-		}
-	}
-	return result
-}
-
-// GetAllHooks returns all hooks from enabled plugins.
-func (r *Registry) GetAllHooks() map[string][]HookMatcher {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-
-	result := make(map[string][]HookMatcher)
-	for _, p := range r.plugins {
-		if !p.Enabled || p.Components.Hooks == nil {
-			continue
-		}
-		for event, matchers := range p.Components.Hooks.Hooks {
-			result[event] = append(result[event], matchers...)
-		}
-	}
-	return result
-}
-
 // defaultRegistry is the package-level plugin registry.
 var defaultRegistry = NewRegistry()
+
+// ProjectPluginFindings lists the plugins cwd's own scopes would load, for the
+// workspace trust prompt: a plugin can carry hooks and MCP servers.
+func ProjectPluginFindings(cwd string) []string {
+	var out []string
+	for _, scope := range []Scope{ScopeProject, ScopeLocal} {
+		plugins, _ := LoadPluginsFromDir(scopeDir(cwd, scope), scope, "")
+		installed, _ := LoadInstalledPlugins(GetInstalledPluginsFile(cwd, scope), scope)
+		for _, p := range append(plugins, installed...) {
+			out = append(out, "load plugin "+p.FullName()+"  ("+string(scope)+" scope)")
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}

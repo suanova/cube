@@ -16,15 +16,23 @@ import (
 type PermissionDecision struct {
 	Behavior perm.Decision
 	Reason   string // e.g. "deny rule: Read(**/.env)", "confirmation: .git/ directory"
-	// Reviewable marks a Prompt the auto-review agent may judge. It is set only
-	// for the auto-review gray-zone default — never for a confirmation safety
-	// check or an ask-rule prompt — so those always escalate to the human.
-	Reviewable bool
+	// By identifies the final authority: config, mode, or grant.
+	By string
+	// Scope describes authorization scope, not config storage. Only runtime
+	// session grants set it to "session"; config and mode leave it empty.
+	Scope string
+	// Judgeable marks a prompt the Autopilot judge may review. Human-only
+	// safety checks and explicit ask rules never set it.
+	Judgeable bool
 }
 
 // decide is a shorthand for building a PermissionDecision.
-func decide(b perm.Decision, reason string) PermissionDecision {
-	return PermissionDecision{Behavior: b, Reason: reason}
+func decide(b perm.Decision, by, reason string) PermissionDecision {
+	d := PermissionDecision{Behavior: b, By: by, Reason: reason}
+	if by == "grant" {
+		d.Scope = "session"
+	}
+	return d
 }
 
 // ---------------------------------------------------------------------------
@@ -37,15 +45,80 @@ func decide(b perm.Decision, reason string) PermissionDecision {
 //  2. Circuit breaker — recursive removal of the filesystem root or the home
 //     directory; the one check held even in bypass mode
 //  3. BypassPermissions mode → allow everything else
-//  4. Confirmation checks (skipped by bypass): the unrecoverable tier
-//     (destructive bash, sensitive paths, data exfiltration — never
-//     judge-reviewable) and the recoverable tier (work-discarding git,
-//     out-of-working-dir writes — the AutoPilot judge may weigh git)
-//  5. Session permissions (runtime overrides)
-//  6. Ask rules
+//  4. Confirmation checks (skipped by bypass): human-only safety checks first;
+//     judgeable checks (work-discarding git and native zsh syntax) still yield
+//     to explicit ask rules, but outrank grants
+//  5. Ask rules — an explicit ask outranks any session grant
+//  6. Session permissions (runtime overrides)
 //  7. Allow rules
 //  8. Mode default
 //  9. Headless / DontAsk coercion: Ask → Deny
+
+// DenyRule returns the deny rule that matches the call, or "".
+func (s *Data) DenyRule(toolName string, args map[string]any) string {
+	return matchAnyForm(toolName, args, s.Permissions.Deny)
+}
+
+// matchAnyForm returns the first pattern matching any spelling of the call's
+// path (see pathForms), or "". Deny and ask rules use it: a rule on a
+// directory must also hold for "dir/../dir/x", "dir//x" and a symlink into it.
+func matchAnyForm(toolName string, args map[string]any, patterns []string) string {
+	if len(patterns) == 0 {
+		return ""
+	}
+	for _, form := range pathForms(toolName, args) {
+		rule := BuildRule(toolName, form)
+		for _, pattern := range patterns {
+			if MatchesToolPattern(toolName, form, rule, pattern) {
+				return pattern
+			}
+		}
+	}
+	return ""
+}
+
+// pathForms includes the submitted path, its cleaned form, and the resolved
+// target when the path is absolute.
+func pathForms(toolName string, args map[string]any) []map[string]any {
+	forms := []map[string]any{args}
+	raw := ruleFilePath(toolName, args)
+	if raw == "" {
+		return forms
+	}
+	cleaned := filepath.Clean(raw)
+	if cleaned != raw {
+		form := maps.Clone(args)
+		form["file_path"] = cleaned
+		forms = append(forms, form)
+	}
+	if filepath.IsAbs(raw) {
+		if resolved := resolvePath(raw); resolved != raw && resolved != cleaned {
+			form := maps.Clone(args)
+			form["file_path"] = resolved
+			forms = append(forms, form)
+		}
+	}
+	return forms
+}
+
+func ruleFilePath(toolName string, args map[string]any) string {
+	switch toolName {
+	case "Read", "Write", "Edit", "NotebookEdit":
+		path, _ := args["file_path"].(string)
+		return path
+	}
+	return ""
+}
+
+// cleanPathArgs normalizes the file path before matching an allow rule.
+func cleanPathArgs(toolName string, args map[string]any) map[string]any {
+	path := ruleFilePath(toolName, args)
+	if path != "" && filepath.Clean(path) != path {
+		args = maps.Clone(args)
+		args["file_path"] = filepath.Clean(path)
+	}
+	return args
+}
 
 // HasPermissionToUseTool is the central permission gate that determines
 // whether a tool invocation should be allowed, denied, or prompted.
@@ -57,54 +130,53 @@ func (s *Data) HasPermissionToUseTool(toolName string, args map[string]any, sess
 	// straddle two postures.
 	session = session.Snapshot()
 
-	rule := BuildRule(toolName, args)
-
 	// ── Step 1: Deny rules ──
-	for _, pattern := range s.Permissions.Deny {
-		if MatchesToolPattern(toolName, args, rule, pattern) {
-			return decide(perm.Reject, "deny rule: "+pattern)
-		}
+	if pattern := s.DenyRule(toolName, args); pattern != "" {
+		return decide(perm.Reject, "config", "deny rule: "+pattern)
 	}
 
 	// ── Step 2: Circuit breaker ──
 	// The one check no mode may skip: a recursive removal of the filesystem
 	// root or the home directory. A guard against model error, not policy.
 	if reason := CircuitBreakerReason(toolName, args); reason != "" {
-		return coerceAsk(decide(perm.Prompt, "circuit breaker: "+reason), session)
+		return coerceAsk(decide(perm.Prompt, "config", "circuit breaker: "+reason), session)
 	}
 
 	// ── Step 3: BypassPermissions mode ──
 	if session != nil && session.Mode == ModeBypassPermissions {
-		return decide(perm.Permit, "mode: bypass permissions")
+		return decide(perm.Permit, "mode", "mode: bypass permissions")
 	}
 
-	// ── Step 4: Confirmation checks ──
-	if reason, reviewable := s.confirmationPromptReason(toolName, args, session); reason != "" {
-		d := decide(perm.Prompt, reason)
-		d.Reviewable = reviewable
+	// ── Step 4: Human-only confirmation checks ──
+	confirmation, judgeable := s.confirmationPromptReason(toolName, args, session)
+	if confirmation != "" && !judgeable {
+		return coerceAsk(decide(perm.Prompt, "config", confirmation), session)
+	}
+
+	// ── Step 5: Ask rules ──
+	if pattern := matchAnyForm(toolName, args, s.Permissions.Ask); pattern != "" {
+		return coerceAsk(decide(perm.Prompt, "config", "ask rule: "+pattern), session)
+	}
+	if confirmation != "" {
+		d := decide(perm.Prompt, "config", confirmation)
+		d.Judgeable = session != nil && session.Mode == ModeAutoPilot
 		return coerceAsk(d, session)
 	}
 
-	// ── Step 5: Session permissions ──
+	// ── Step 6: Session permissions ──
+	args = cleanPathArgs(toolName, args)
 	if session != nil {
 		if session.IsToolAllowed(toolName) {
-			return decide(perm.Permit, "session: allow all "+toolName)
+			return decide(perm.Permit, "grant", "session: allow all "+toolName)
 		}
 		if pattern, ok := MatchAllowList(toolName, args, slices.Collect(maps.Keys(session.AllowedPatterns))); ok {
-			return decide(perm.Permit, "session pattern: "+pattern)
-		}
-	}
-
-	// ── Step 6: Ask rules ──
-	for _, pattern := range s.Permissions.Ask {
-		if MatchesToolPattern(toolName, args, rule, pattern) {
-			return coerceAsk(decide(perm.Prompt, "ask rule: "+pattern), session)
+			return decide(perm.Permit, "grant", "session pattern: "+pattern)
 		}
 	}
 
 	// ── Step 7: Allow rules ──
 	if pattern, ok := MatchAllowList(toolName, args, s.Permissions.Allow); ok {
-		return decide(perm.Permit, "allow rule: "+pattern)
+		return decide(perm.Permit, "config", "allow rule: "+pattern)
 	}
 
 	// ── Step 8/9: Mode default + headless coercion ──
@@ -112,37 +184,20 @@ func (s *Data) HasPermissionToUseTool(toolName string, args map[string]any, sess
 }
 
 // confirmationPromptReason reports why a call requires confirmation and whether
-// the AutoPilot judge may weigh it. Bypass mode skips this step entirely. Only
-// the recoverable git tier is the judge's to weigh; every other reason here —
-// real destruction, a sensitive path, a write reaching outside the working
-// directory — stays the human's call.
-func (s *Data) confirmationPromptReason(toolName string, args map[string]any, session *SessionPermissions) (reason string, reviewable bool) {
+// the Autopilot judge may weigh it. Bypass mode skips this step entirely.
+func (s *Data) confirmationPromptReason(toolName string, args map[string]any, session *SessionPermissions) (reason string, judgeable bool) {
 	if reason, recoverable := ConfirmationTier(toolName, args); reason != "" {
 		return "confirmation: " + reason, recoverable
 	}
 
 	if session != nil && len(session.WorkingDirectories) > 0 {
 		if toolName == "Edit" || toolName == "Write" {
-			if fp, ok := filePathArg(toolName, args); ok && !isInWorkingDirectory(fp, session.WorkingDirectories) {
+			if fp, ok := args["file_path"].(string); ok && !isInWorkingDirectory(fp, session.WorkingDirectories) {
 				return "outside working directory", false
 			}
 		}
 	}
 	return "", false
-}
-
-// filePathArg extracts the file-path argument for a file tool, honoring each
-// tool's own parameter name: Edit takes "path"; Read, Write, and NotebookEdit
-// take "file_path". ok is false when the argument is absent. This is the single
-// source of truth for the mapping, so Edit's path-key divergence lives here
-// rather than being re-checked at every call site.
-func filePathArg(toolName string, args map[string]any) (string, bool) {
-	key := "file_path"
-	if toolName == "Edit" {
-		key = "path"
-	}
-	fp, ok := args[key].(string)
-	return fp, ok
 }
 
 // ModeDefault is step 7 of the permission pipeline: the decision for a tool
@@ -151,32 +206,32 @@ func filePathArg(toolName string, args map[string]any) (string, bool) {
 // shares this one mode table instead of carrying its own (perm.Checker).
 func ModeDefault(toolName string, mode OperationMode) PermissionDecision {
 	if perm.IsSafeTool(toolName) {
-		return decide(perm.Permit, "mode: safe tool")
+		return decide(perm.Permit, "mode", "mode: safe tool")
 	}
 
 	switch mode {
 	case ModeBypassPermissions:
-		return decide(perm.Permit, "mode: bypass permissions")
+		return decide(perm.Permit, "mode", "mode: bypass permissions")
 	case ModeAutoAccept:
 		if perm.IsEditTool(toolName) {
-			return decide(perm.Permit, "mode: accept edits")
+			return decide(perm.Permit, "mode", "mode: accept edits")
 		}
-		return decide(perm.Prompt, "mode: accept edits requires confirmation")
+		return decide(perm.Prompt, "mode", "mode: accept edits requires confirmation")
 	case ModeAutoPilot:
 		// Edits are auto-approved like accept-edits; non-edit tools fall to a
-		// reviewable Prompt — the gray zone the review agent judges.
+		// judgeable Prompt — the gray zone the judge judges.
 		if perm.IsEditTool(toolName) {
-			return decide(perm.Permit, "mode: auto review (edits)")
+			return decide(perm.Permit, "mode", "mode: autopilot (edits)")
 		}
-		d := decide(perm.Prompt, "mode: auto review requires confirmation")
-		d.Reviewable = true
+		d := decide(perm.Prompt, "mode", "mode: autopilot review")
+		d.Judgeable = true
 		return d
 	case ModeReadOnly:
-		return decide(perm.Reject, "mode: read-only")
+		return decide(perm.Reject, "mode", "mode: read-only")
 	case ModeDontAsk:
-		return decide(perm.Reject, "mode: don't ask (auto-deny)")
+		return decide(perm.Reject, "mode", "mode: don't ask (auto-deny)")
 	default: // ModeNormal
-		return decide(perm.Prompt, "mode: default requires confirmation")
+		return decide(perm.Prompt, "mode", "mode: default requires confirmation")
 	}
 }
 
@@ -187,16 +242,14 @@ func ModeDefault(toolName string, mode OperationMode) PermissionDecision {
 // earlier in the pipeline and still override this, except that Bypass
 // Permissions deliberately skips confirmation checks after honoring deny rules.
 func ModeDefaultForCall(toolName string, args map[string]any, mode OperationMode) PermissionDecision {
-	if toolName == "Bash" {
-		if cmd, ok := args["command"].(string); ok && IsReadOnlyBashCommand(cmd) {
-			return decide(perm.Permit, "mode: read-only bash command")
-		}
+	if cmd, ok := args["command"].(string); ok && IsReadOnlyShellCommand(toolName, cmd) {
+		return decide(perm.Permit, "mode", "mode: read-only "+strings.ToLower(toolName)+" command")
 	}
 	// Listing scheduled jobs is read-only; create/delete still follow the
 	// mode default like any other mutating call.
 	if toolName == "Cron" {
 		if action, ok := args["action"].(string); ok && action == "list" {
-			return decide(perm.Permit, "mode: read-only cron listing")
+			return decide(perm.Permit, "mode", "mode: read-only cron listing")
 		}
 	}
 	return ModeDefault(toolName, mode)
@@ -215,29 +268,24 @@ func coerceAsk(decision PermissionDecision, session *SessionPermissions) Permiss
 		return decision
 	}
 	if session.Mode == ModeDontAsk {
-		return decide(perm.Reject, "mode: don't ask (auto-deny): "+decision.Reason)
+		return decide(perm.Reject, "mode", "mode: don't ask (auto-deny): "+decision.Reason)
 	}
 	if session.ShouldAvoidPrompts {
-		return decide(perm.Reject, "headless: "+decision.Reason)
+		return decide(perm.Reject, "mode", "headless: "+decision.Reason)
 	}
 	return decision
 }
 
-// ResolveHookAllow checks if a hook's "allow" decision should be honored.
-// Returns false if a deny rule, a safety check (either tier), or an explicit
-// ask rule overrides the hook's decision. This implements the safety
-// invariant: deny rules > safety checks > ask rules > hook allow.
-func (s *Data) ResolveHookAllow(toolName string, args map[string]any, session *SessionPermissions) bool {
+// CanApproveByHook checks hook approval eligibility without invoking a hook or approving.
+// Precedence is deny rules > safety checks > explicit ask rules > hook approval.
+func (s *Data) CanApproveByHook(toolName string, args map[string]any, session *SessionPermissions) bool {
 	// Same reason HasPermissionToUseTool snapshots: this runs on the agent
 	// goroutine, and the working directories it reads below are rewritten by
 	// the UI goroutine whenever the user cycles the mode mid-turn.
 	session = session.Snapshot()
 
-	rule := BuildRule(toolName, args)
-	for _, pattern := range s.Permissions.Deny {
-		if MatchesToolPattern(toolName, args, rule, pattern) {
-			return false
-		}
+	if s.DenyRule(toolName, args) != "" {
+		return false
 	}
 	// A hook cannot vouch for anything a safety check holds — the circuit
 	// breaker or either confirmation tier: there is no judge in this path to
@@ -248,12 +296,7 @@ func (s *Data) ResolveHookAllow(toolName string, args map[string]any, session *S
 	if reason, _ := s.confirmationPromptReason(toolName, args, session); reason != "" {
 		return false
 	}
-	for _, pattern := range s.Permissions.Ask {
-		if MatchesToolPattern(toolName, args, rule, pattern) {
-			return false
-		}
-	}
-	return true
+	return matchAnyForm(toolName, args, s.Permissions.Ask) == ""
 }
 
 // CheckPermission is a convenience wrapper returning just the behavior.
@@ -285,8 +328,15 @@ func BuildRule(toolName string, args map[string]any) string {
 		}
 
 	case "Read", "Write", "Edit":
-		if fp, ok := filePathArg(toolName, args); ok {
+		if fp, ok := args["file_path"].(string); ok {
 			argStr = fp
+		}
+
+	case "PowerShell":
+		// The whole command, so a grant covers exactly the command approved.
+		// An empty argument would match every PowerShell call.
+		if cmd, ok := args["command"].(string); ok {
+			argStr = normalizePowerShell(cmd)
 		}
 
 	case "WebFetch":
@@ -418,33 +468,23 @@ func bashRuleForms(cmd string) []string {
 	return forms
 }
 
+// bashSubcommandRuleForms returns the allow-rule forms for each subcommand,
+// naming the executable as written (a git rule must not cover ./x/git); nil
+// when the command does not parse or expands at run time.
 func bashSubcommandRuleForms(cmd string) [][]string {
-	var parsed []parsedCommand
-	if file := parseBashAST(cmd); file != nil {
-		parsed = extractCommandsAST(file)
+	if nativeZshReviewReason(cmd) != "" {
+		return nil
 	}
-
-	if len(parsed) > 0 {
-		result := make([][]string, 0, len(parsed))
-		for _, subCmd := range parsed {
-			forms := []string{subCmd.String()}
-			if normalized := normalizeParsedCommand(subCmd); normalized != "" && normalized != subCmd.String() {
-				forms = append(forms, normalized)
-			}
-			result = append(result, forms)
-		}
-		return result
+	file := parseBashAST(cmd)
+	if file == nil || expandsAtRunTime(file) {
+		return nil
 	}
-
-	rawCommands := extractBashCommands(cmd)
-	result := make([][]string, 0, len(rawCommands))
-	for _, raw := range rawCommands {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-		forms := []string{raw}
-		if normalized := normalizeBashCommand(raw); normalized != "" && normalized != raw {
+	parsed := extractCommandsAST(file)
+	result := make([][]string, 0, len(parsed))
+	for _, subCmd := range parsed {
+		subCmd.Name = subCmd.Argv0
+		forms := []string{subCmd.String()}
+		if normalized := normalizeParsedCommand(subCmd); normalized != "" && normalized != forms[0] {
 			forms = append(forms, normalized)
 		}
 		result = append(result, forms)
@@ -475,6 +515,25 @@ func extractBashCommands(cmd string) []string {
 // allow checks must use matchAllowPatterns, which requires every subcommand to
 // be covered by the allow set.
 func MatchesToolPattern(toolName string, args map[string]any, rule, pattern string) bool {
+	if toolName == "PowerShell" {
+		cmd, _ := args["command"].(string)
+		return matchPowerShellDeny(cmd, pattern)
+	}
+	if path := ruleFilePath(toolName, args); path != "" {
+		name, glob := parseRule(pattern)
+		if name != toolName {
+			return false
+		}
+		path = strings.TrimPrefix(filepath.ToSlash(path), "./")
+		glob = strings.TrimPrefix(filepath.ToSlash(glob), "./")
+		if dir, ok := strings.CutSuffix(glob, "/**"); ok && !strings.ContainsAny(dir, "*?") {
+			return path == dir || strings.HasPrefix(path, dir+"/")
+		}
+		return matchGlob(path, glob)
+	}
+	if toolName == "Bash" && isBareShellRule(pattern) {
+		return true
+	}
 	if MatchRule(rule, pattern) {
 		return true
 	}
@@ -507,6 +566,20 @@ func MatchesToolPattern(toolName string, args map[string]any, rule, pattern stri
 func MatchAllowList(toolName string, args map[string]any, patterns []string) (string, bool) {
 	if len(patterns) == 0 {
 		return "", false
+	}
+	if toolName == "PowerShell" {
+		cmd, _ := args["command"].(string)
+		for _, pattern := range patterns {
+			if matchPowerShellAllow(cmd, pattern) {
+				return pattern, true
+			}
+		}
+		return "", false
+	}
+	if toolName == "Bash" {
+		if i := slices.IndexFunc(patterns, isBareShellRule); i >= 0 {
+			return patterns[i], true
+		}
 	}
 	if toolName != "Bash" {
 		rule := BuildRule(toolName, args)
@@ -556,24 +629,28 @@ func MatchAllowList(toolName string, args map[string]any, patterns []string) (st
 // or the home directory. It is the only check bypass mode cannot skip — a
 // circuit breaker against model error, not a permission policy.
 func CircuitBreakerReason(toolName string, args map[string]any) string {
-	if cmd, ok := bashCommandArg(toolName, args); ok && isRootOrHomeRemoval(cmd) {
+	if cmd, ok := shellCommandArg("Bash", toolName, args); ok && isRootOrHomeRemoval(cmd) {
 		return "removal targets the filesystem root or home directory"
+	}
+	if cmd, ok := shellCommandArg("PowerShell", toolName, args); ok && isPowerShellRootOrHomeRemoval(cmd) {
+		return "removal targets a drive root or the home directory"
 	}
 	return ""
 }
 
-// ConfirmationTier classifies a call against both confirmation tiers in one
-// pass: why it is held, and whether it is the recoverable tier the AutoPilot
-// judge may weigh. The tier travels with the reason rather than being
-// re-derived at each gate, so a reason added later cannot land in the judge's
-// lap by omission. Gates that cannot ask — the subagent gate outside bypass
-// mode — turn any reason into a hard deny.
-func ConfirmationTier(toolName string, args map[string]any) (reason string, recoverable bool) {
+// ConfirmationTier reports why a call is held and whether Autopilot may
+// review it. Gates without a judge must still respect either tier.
+func ConfirmationTier(toolName string, args map[string]any) (reason string, judgeable bool) {
 	if reason := UnrecoverableReason(toolName, args); reason != "" {
 		return reason, false
 	}
 	if reason := RecoverableReason(toolName, args); reason != "" {
 		return reason, true
+	}
+	if cmd, ok := shellCommandArg("Bash", toolName, args); ok {
+		if reason := nativeZshReviewReason(cmd); reason != "" {
+			return reason, true
+		}
 	}
 	return "", false
 }
@@ -581,27 +658,28 @@ func ConfirmationTier(toolName string, args map[string]any) (reason string, reco
 // RecoverableReason is the recoverable confirmation tier (work-discarding git
 // commands) — the tier the AutoPilot judge may weigh and bypass mode skips.
 func RecoverableReason(toolName string, args map[string]any) string {
-	if cmd, ok := bashCommandArg(toolName, args); ok && isGitDiscardingCommand(cmd) {
+	if cmd, ok := shellCommandArg("Bash", toolName, args); ok && isGitDiscardingCommand(cmd) {
+		return "git command that discards work"
+	}
+	if cmd, ok := shellCommandArg("PowerShell", toolName, args); ok && powerShellGitDiscarding(cmd) {
 		return "git command that discards work"
 	}
 	return ""
 }
 
-// UnrecoverableReason is the unrecoverable confirmation tier: the calls whose
-// effect nothing can bring back. Bypass mode skips it (only the circuit
-// breaker survives bypass); in every other mode it prompts, and the AutoPilot
-// judge can never approve it — the judge may only weigh the recoverable tier
-// (RecoverableReason).
+// UnrecoverableReason reports confirmation checks that Autopilot cannot waive,
+// such as destructive commands or sensitive paths. Bypass mode skips these
+// checks, but not the circuit breaker.
 func UnrecoverableReason(toolName string, args map[string]any) string {
 	switch toolName {
 	case "Edit", "Write", "NotebookEdit":
-		if fp, ok := filePathArg(toolName, args); ok {
+		if fp, ok := args["file_path"].(string); ok {
 			if reason := isSensitivePath(fp); reason != "" {
 				return reason
 			}
 		}
 	case "Bash":
-		if cmd, ok := bashCommandArg(toolName, args); ok {
+		if cmd, ok := shellCommandArg("Bash", toolName, args); ok {
 			if isDestructiveCommand(cmd) {
 				return "destructive command"
 			}
@@ -609,13 +687,18 @@ func UnrecoverableReason(toolName string, args map[string]any) string {
 				return reason
 			}
 		}
+	case "PowerShell":
+		if cmd, ok := shellCommandArg("PowerShell", toolName, args); ok && isDestructivePowerShellCommand(cmd) {
+			return "destructive command"
+		}
 	}
 	return ""
 }
 
-// bashCommandArg extracts a Bash tool call's command string.
-func bashCommandArg(toolName string, args map[string]any) (string, bool) {
-	if toolName != "Bash" {
+// shellCommandArg extracts the command of a call to the shell tool named
+// shell (Bash or PowerShell).
+func shellCommandArg(shell, toolName string, args map[string]any) (string, bool) {
+	if toolName != shell {
 		return "", false
 	}
 	cmd, ok := args["command"].(string)

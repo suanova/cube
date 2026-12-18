@@ -64,8 +64,8 @@ func TestSetStorageDirKeepsRunningWorker(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	running := task.NewAgentTask("live-worker", "Explore", "Audit deps", ctx, cancel)
-	task.Default().RegisterTask(running)
+	pool := task.NewRunSet()
+	running := pool.CreateAgentTask("live-worker", "Explore", "Audit deps", ctx, cancel)
 	t.Cleanup(func() { running.Complete(nil) })
 
 	writer := NewStore()
@@ -77,7 +77,7 @@ func TestSetStorageDirKeepsRunningWorker(t *testing.T) {
 		t.Fatalf("Update: %v", err)
 	}
 
-	adopter := NewStore()
+	adopter := NewStoreWithTasks(pool)
 	if err := adopter.SetStorageDir(dir); err != nil {
 		t.Fatalf("SetStorageDir (adopt): %v", err)
 	}

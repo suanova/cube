@@ -1,8 +1,6 @@
 package llm
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -10,110 +8,169 @@ import (
 	"sync"
 	"time"
 
-	"github.com/genai-io/san/internal/atomicfile"
-	"github.com/genai-io/san/internal/confdir"
+	"github.com/genai-io/san/internal/infra/atomicfile"
+	"github.com/genai-io/san/internal/infra/confdir"
+	"github.com/genai-io/san/internal/setting"
 )
 
-const (
-	// modelCacheTTL is the time-to-live for cached models
-	modelCacheTTL = 24 * time.Hour
-)
+// What the user connected, and what they chose.
+//
+// The user store is providers.json in San's config directory. It holds
+// connections, the default model, and per-model preferences (token limits,
+// thinking effort). A project's providers.json overrides only the current
+// model. Provider-supplied metadata lives in modelcache.go.
+//
+// Several Stores are open at once — the app has one, the /models picker opens
+// its own — so a write lands on disk and the others catch up via Reload.
 
-// ConnectionInfo stores connection information for a provider
+// ConnectionInfo records that a provider is connected, and by which method.
 type ConnectionInfo struct {
 	AuthMethod  AuthMethod `json:"authMethod"`
 	ConnectedAt time.Time  `json:"connectedAt"`
 }
 
-// modelCache stores cached model information
-type modelCache struct {
-	CachedAt time.Time   `json:"cachedAt"`
-	Models   []ModelInfo `json:"models"`
-}
-
-// CurrentModelInfo stores the current model with its provider info
+// CurrentModelInfo names the model San is inferring through. The provider and
+// auth method travel with the ID because the same ID can be served by several
+// of them, with different windows and different pricing.
 type CurrentModelInfo struct {
 	ModelID    string     `json:"modelId"`
-	Provider   Name       `json:"provider"`
+	Provider   ProviderID `json:"provider"`
 	AuthMethod AuthMethod `json:"authMethod"`
 }
 
-// tokenLimitOverride stores custom token limits for a model
-type tokenLimitOverride struct {
-	InputTokenLimit  int `json:"inputTokenLimit"`
-	OutputTokenLimit int `json:"outputTokenLimit"`
-}
+// The user-defined OpenAI-compatible provider.
+//
+// There is one of it, and its ID is fixed: a user-chosen name would add rename
+// bookkeeping without distinguishing anything. The two names below are what
+// identify it — in the store, in the secret store, and in the Providers tab —
+// and they live here beside the config they key rather than in whichever
+// package happens to open the connection.
+const (
+	// CustomProvider is the provider name the user-defined endpoint is
+	// registered and stored under.
+	CustomProvider ProviderID = "custom"
+	// CustomAPIKeyEnvVar is where its credential is kept.
+	CustomAPIKeyEnvVar = "CUBE_CUSTOM_API_KEY"
+)
 
 // CustomProviderConfig stores the user-defined OpenAI-compatible provider added
 // via the /models Providers tab. The API key is not kept here — it lives in the
-// secret store under the provider's env var.
+// secret store under CustomAPIKeyEnvVar.
 type CustomProviderConfig struct {
 	ID      string `json:"id"`
 	BaseURL string `json:"baseURL"`
 }
 
-// storeData is the persisted data structure
+// storeData is providers.json, as written.
 type storeData struct {
-	Connections     map[string]ConnectionInfo     `json:"connections"`               // key: provider
-	Models          map[string]modelCache         `json:"models"`                    // key: provider:authMethod
-	Current         *CurrentModelInfo             `json:"current"`                   // current model with provider info
-	SearchProvider  *string                       `json:"searchProvider,omitempty"`  // search provider name (exa, serper, brave)
-	TokenLimits     map[string]tokenLimitOverride `json:"tokenLimits,omitempty"`     // key: modelID
-	ThinkingEfforts map[string]string             `json:"thinkingEfforts,omitempty"` // key: modelID; value: provider-native effort label
-	CustomProvider  *CustomProviderConfig         `json:"customProvider,omitempty"`  // user-defined OpenAI-compatible provider
+	Connections     map[string]ConnectionInfo `json:"connections"`               // key: provider
+	Models          map[string]modelCache     `json:"models"`                    // key: provider:authMethod
+	Current         *CurrentModelInfo         `json:"current"`                   // current model with provider info
+	SearchProvider  *string                   `json:"searchProvider,omitempty"`  // search provider name (exa, serper, brave)
+	ContextLimits   map[string]contextLimit   `json:"tokenLimits,omitempty"`     // key: modelID
+	ThinkingEfforts map[string]string         `json:"thinkingEfforts,omitempty"` // key: modelID; value: provider-native effort label
+	CustomProvider  *CustomProviderConfig     `json:"customProvider,omitempty"`  // user-defined OpenAI-compatible provider
 }
 
-// Store manages provider configuration persistence
+// modelSelection is the project store; connections and preferences stay user-wide.
+type modelSelection struct {
+	Current *CurrentModelInfo `json:"current"`
+}
+
+// Store holds user preferences and an optional project model override.
+// Every accessor locks; the data is unexported.
 type Store struct {
-	mu   sync.RWMutex
-	path string
-	data storeData
+	mu             sync.RWMutex
+	path           string
+	projectPath    string
+	data           storeData
+	projectCurrent *CurrentModelInfo
 }
 
-// NewStore creates a new Store instance
+// NewStore opens the user store without a project override.
 func NewStore() (*Store, error) {
+	return NewStoreForCwd("")
+}
+
+// NewStoreForCwd opens the user store and the current checkout's model override.
+// Outside Git, the project is cwd itself. Missing files are a first run.
+func NewStoreForCwd(cwd string) (*Store, error) {
 	homeDir, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
 	}
 
+	if real, err := filepath.EvalSymlinks(homeDir); err == nil {
+		homeDir = real
+	}
 	configDir := confdir.Dir(homeDir)
 	if err := os.MkdirAll(configDir, 0o755); err != nil {
 		return nil, err
 	}
 
-	store := &Store{
-		path: filepath.Join(configDir, "providers.json"),
-		data: storeData{
-			Connections: make(map[string]ConnectionInfo),
-			Models:      make(map[string]modelCache),
-		},
+	store := &Store{path: filepath.Join(configDir, "providers.json")}
+	if cwd != "" {
+		store.projectPath, err = projectModelPath(cwd)
+		if err != nil {
+			return nil, err
+		}
+		if store.projectPath == store.path {
+			store.projectPath = ""
+		}
 	}
-
-	// Load existing data if available
-	if err := store.load(); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := store.load(); err != nil {
 		return nil, err
 	}
-
 	return store, nil
 }
 
-// load reads the store data from disk
+func projectModelPath(cwd string) (string, error) {
+	cwd, err := filepath.Abs(cwd)
+	if err != nil {
+		return "", err
+	}
+	if real, err := filepath.EvalSymlinks(cwd); err == nil {
+		cwd = real
+	}
+	return filepath.Join(confdir.Dir(confdir.RepoRoot(cwd)), "providers.json"), nil
+}
+
+// ProjectModelFindings names repository-supplied routing that waits for trust.
+// Untracked model files are personal choices, like other local configuration.
+func ProjectModelFindings(cwd string) []string {
+	path, err := projectModelPath(cwd)
+	if err != nil || setting.UntrackedInRepo(path) {
+		return nil
+	}
+	var selection modelSelection
+	if atomicfile.ReadJSON(path, &selection) != nil || selection.Current == nil {
+		return nil
+	}
+	current := selection.Current
+	file, _ := filepath.Rel(cwd, path)
+	return []string{fmt.Sprintf("send prompts to %s (%s, %s)  (%s)", current.ModelID, current.Provider, current.AuthMethod, file)}
+}
+
 func (s *Store) load() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.loadLocked()
+}
 
-	data, err := os.ReadFile(s.path)
-	if err != nil {
-		return fmt.Errorf("read provider store %s: %w", s.path, err)
+// loadLocked replaces both snapshots, including fields removed on disk.
+func (s *Store) loadLocked() error {
+	var data storeData
+	if err := atomicfile.ReadJSON(s.path, &data); err != nil {
+		return err
 	}
-
-	if err := json.Unmarshal(data, &s.data); err != nil {
-		return fmt.Errorf("parse provider store: %w", err)
+	var project modelSelection
+	if s.projectPath != "" && (setting.IsWorkspaceTrusted(filepath.Dir(filepath.Dir(s.projectPath))) || setting.UntrackedInRepo(s.projectPath)) {
+		if err := atomicfile.ReadJSON(s.projectPath, &project); err != nil {
+			return err
+		}
 	}
-
-	// Initialize maps if nil
-	s.ensureMapsInitialized()
+	s.data, s.projectCurrent = data, project.Current
+	s.initMaps()
 	return nil
 }
 
@@ -127,35 +184,41 @@ func (s *Store) load() error {
 // pick up the new model's name and limit instead of falling back to the raw ID
 // and "--". A missing file is not an error: nothing has been persisted yet.
 func (s *Store) Reload() error {
-	if err := s.load(); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	return nil
+	return s.load()
 }
 
-// ensureMapsInitialized ensures all map fields are non-nil
-func (s *Store) ensureMapsInitialized() {
+// initMaps fills in the maps an older file — or a hand-edited one — may not
+// have, so every writer can assign without checking first.
+func (s *Store) initMaps() {
 	if s.data.Connections == nil {
 		s.data.Connections = make(map[string]ConnectionInfo)
 	}
 	if s.data.Models == nil {
 		s.data.Models = make(map[string]modelCache)
 	}
-	if s.data.TokenLimits == nil {
-		s.data.TokenLimits = make(map[string]tokenLimitOverride)
+	if s.data.ContextLimits == nil {
+		s.data.ContextLimits = make(map[string]contextLimit)
 	}
 	if s.data.ThinkingEfforts == nil {
 		s.data.ThinkingEfforts = make(map[string]string)
 	}
 }
 
-// save writes the store data to disk
+// save writes user metadata without reverting a default selected by another
+// Store. Model selection writes use their own read-modify-write path.
 func (s *Store) save() error {
-	return atomicfile.WriteJSON(s.path, s.data, 0o644)
+	return atomicfile.WithLock(s.path+".lock", func() error {
+		var latest modelSelection
+		if err := atomicfile.ReadJSON(s.path, &latest); err != nil {
+			return err
+		}
+		s.data.Current = latest.Current
+		return atomicfile.WriteJSON(s.path, s.data, 0o644)
+	})
 }
 
-// Connect saves a connection for a provider
-func (s *Store) Connect(provider Name, authMethod AuthMethod) error {
+// Connect records that a provider is connected by this auth method.
+func (s *Store) Connect(provider ProviderID, authMethod AuthMethod) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -167,8 +230,8 @@ func (s *Store) Connect(provider Name, authMethod AuthMethod) error {
 	return s.save()
 }
 
-// IsConnected checks if a provider is connected with the specified auth method
-func (s *Store) IsConnected(provider Name, authMethod AuthMethod) bool {
+// IsConnected reports whether a provider is connected by this auth method.
+func (s *Store) IsConnected(provider ProviderID, authMethod AuthMethod) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -179,8 +242,8 @@ func (s *Store) IsConnected(provider Name, authMethod AuthMethod) bool {
 	return conn.AuthMethod == authMethod
 }
 
-// GetConnection returns the connection info for a provider
-func (s *Store) GetConnection(provider Name) (ConnectionInfo, bool) {
+// Connection returns a provider's connection, if it has one.
+func (s *Store) Connection(provider ProviderID) (ConnectionInfo, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -206,18 +269,18 @@ func (s *Store) ResolveAuthMethod(current *CurrentModelInfo) AuthMethod {
 // ConnectionAuthMethod returns the auth method of a provider's active
 // connection, or "" when it has none. Nil-receiver safe, for callers that hold
 // a provider but no model (llm.Client resolving its own context window).
-func (s *Store) ConnectionAuthMethod(provider Name) AuthMethod {
+func (s *Store) ConnectionAuthMethod(provider ProviderID) AuthMethod {
 	if s == nil {
 		return ""
 	}
-	if conn, ok := s.GetConnection(provider); ok {
+	if conn, ok := s.Connection(provider); ok {
 		return conn.AuthMethod
 	}
 	return ""
 }
 
-// GetConnections returns all connections
-func (s *Store) GetConnections() map[string]ConnectionInfo {
+// Connections returns a copy of every connection, keyed by provider.
+func (s *Store) Connections() map[string]ConnectionInfo {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -227,7 +290,7 @@ func (s *Store) GetConnections() map[string]ConnectionInfo {
 }
 
 // Disconnect removes the connection for a provider.
-func (s *Store) Disconnect(provider Name) error {
+func (s *Store) Disconnect(provider ProviderID) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -235,226 +298,138 @@ func (s *Store) Disconnect(provider Name) error {
 	return s.save()
 }
 
-// RemoveCachedModels removes cached models for a provider and auth method.
-func (s *Store) RemoveCachedModels(provider Name, authMethod AuthMethod) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	delete(s.data.Models, makemodelCacheKey(provider, authMethod))
-	return s.save()
-}
-
-// ClearCurrentModel clears the current model selection.
+// ClearCurrentModel removes the effective selection, revealing the user default
+// when a project override is cleared.
 func (s *Store) ClearCurrentModel() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.data.Current = nil
-	return s.save()
+	if err := s.loadLocked(); err != nil {
+		return err
+	}
+	if s.projectCurrent != nil {
+		return s.saveProjectModel(nil)
+	}
+	return s.saveUserModel(nil)
 }
 
-// CacheModels saves model information for a provider.
-func (s *Store) CacheModels(provider Name, authMethod AuthMethod, models []ModelInfo) error {
+// SetCurrentModel seeds an unset user default; later choices apply only to the
+// project. A user-only store always writes the user default.
+func (s *Store) SetCurrentModel(modelID string, provider ProviderID, authMethod AuthMethod) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key := makemodelCacheKey(provider, authMethod)
-	s.data.Models[key] = modelCache{
-		CachedAt: time.Now(),
-		Models:   models,
+	// Another store may have established the user default since this one opened.
+	if err := s.loadLocked(); err != nil {
+		return err
 	}
-
-	return s.save()
-}
-
-// GetCachedModels returns cached models if they exist and are not expired
-func (s *Store) GetCachedModels(provider Name, authMethod AuthMethod) ([]ModelInfo, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	cache, ok := s.data.Models[makemodelCacheKey(provider, authMethod)]
-	if !ok {
-		return nil, false
-	}
-	if time.Since(cache.CachedAt) > modelCacheTTL {
-		return nil, false
-	}
-
-	return cache.Models, true
-}
-
-// makemodelCacheKey creates a cache key for provider and auth method
-func makemodelCacheKey(provider Name, authMethod AuthMethod) string {
-	return string(provider) + ":" + string(authMethod)
-}
-
-// GetAllCachedModels returns all cached models grouped by provider key
-func (s *Store) GetAllCachedModels() map[string][]ModelInfo {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	result := make(map[string][]ModelInfo)
-	for key, cache := range s.data.Models {
-		if time.Since(cache.CachedAt) > modelCacheTTL {
-			continue
-		}
-		result[key] = cache.Models
-	}
-	return result
-}
-
-// GetAllCachedModelsIncludeExpired returns all cached models regardless of TTL.
-// Used to show stale data immediately rather than blocking the UI.
-func (s *Store) GetAllCachedModelsIncludeExpired() map[string][]ModelInfo {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	result := make(map[string][]ModelInfo)
-	for key, cache := range s.data.Models {
-		if len(cache.Models) > 0 {
-			result[key] = cache.Models
-		}
-	}
-	return result
-}
-
-// CachedModelDisplayName returns the display name for a model ID found in any
-// cached provider list, ignoring TTL. Returns "" if the ID isn't cached.
-//
-// The same model can be cached under several provider/auth keys (e.g. a model
-// offered both directly and via an aggregator). One provider may list a real
-// display name ("DeepSeek V4 Pro") while another only echoes the raw ID
-// ("deepseek-v4-pro"). Returning whichever entry we hit first would make the
-// status bar flicker between the two, because Go randomizes map iteration
-// order between renders. So we prefer a real display name — one that differs
-// from the ID — and only fall back to the raw name/ID when no real name
-// exists. Scans in place without allocating, since it runs on every render.
-func (s *Store) CachedModelDisplayName(id string) string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	raw := "" // the raw ID echoed back as a name; used only if no real name is found
-	for _, cache := range s.data.Models {
-		for _, m := range cache.Models {
-			if m.ID != id {
-				continue
-			}
-			name := m.DisplayName
-			if name == "" {
-				name = m.Name
-			}
-			if name != "" && name != id {
-				return name // a real, human-readable display name
-			}
-			raw = name // keep scanning in case another provider has a real name
-		}
-	}
-	return raw
-}
-
-// CachedModelLimitsForProvider returns the token limits for a model ID from a
-// single provider/auth cache, ignoring TTL. Returns (0, 0) when that cache has
-// no entry reporting a context window for the ID.
-//
-// Unlike CachedModelLimits it reads only the one cache keyed by provider+auth,
-// so it is deterministic: it can never flicker between two providers that
-// advertise different windows for the same ID (e.g. gpt-5.5 at 400k via Direct
-// API and 272k via the ChatGPT subscription). It ignores TTL on purpose — the
-// status bar wants the current model's own window even from a stale cache,
-// since context windows rarely change and a stale-but-correct value beats
-// falling back to a random cross-provider one once the cache expires.
-func (s *Store) CachedModelLimitsForProvider(provider Name, authMethod AuthMethod, id string) (inputLimit, outputLimit int) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	cache, ok := s.data.Models[makemodelCacheKey(provider, authMethod)]
-	if !ok {
-		return 0, 0
-	}
-	for _, m := range cache.Models {
-		if m.ID == id && m.InputTokenLimit > 0 {
-			return m.InputTokenLimit, m.OutputTokenLimit
-		}
-	}
-	return 0, 0
-}
-
-// CachedModelReasoningForProvider returns normalized reasoning metadata for one
-// model from a single provider/auth cache, ignoring TTL. Like token limits, the
-// same model ID can expose different capabilities through different auth paths,
-// so this lookup must remain provider-scoped and deterministic.
-func (s *Store) CachedModelReasoningForProvider(provider Name, authMethod AuthMethod, id string) (*ReasoningCapability, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	cache, ok := s.data.Models[makemodelCacheKey(provider, authMethod)]
-	if !ok {
-		return nil, false
-	}
-	for _, model := range cache.Models {
-		// The cached capability was already normalized by NewReasoningCapability
-		// at write time, so hand it back as-is rather than re-normalizing on every
-		// (hot-path) lookup. Callers treat it as read-only.
-		if model.ID == id && model.Reasoning != nil {
-			return model.Reasoning, true
-		}
-	}
-	return nil, false
-}
-
-// CachedModelLimits returns the token limits for a model ID found in any
-// cached provider list, ignoring TTL. Returns (0, 0) when no cached entry
-// reports a context window for the ID.
-//
-// The companion to CachedModelDisplayName, and for the same reason: the same
-// model can be cached under several provider/auth keys, and only some report a
-// context window. An OpenAI-compatible aggregator often echoes the raw model ID
-// with no context length (limit 0), while the model's native provider knows the
-// real window (e.g. DeepSeek V4 Pro at 1M). Resolving the limit from only the
-// current provider's cache would then render "--" even though another cache
-// knows the answer. So we scan all caches for the ID. When several report a
-// non-zero window we keep the largest, both because it best reflects the
-// model's real capability and because a fixed choice is deterministic — Go
-// randomizes map iteration order, so returning the first hit would flicker the
-// status bar between providers. Scans in place without allocating, since it
-// feeds the status bar on every render.
-func (s *Store) CachedModelLimits(id string) (inputLimit, outputLimit int) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	for _, cache := range s.data.Models {
-		for _, m := range cache.Models {
-			if m.ID == id && m.InputTokenLimit > inputLimit {
-				inputLimit, outputLimit = m.InputTokenLimit, m.OutputTokenLimit
-			}
-		}
-	}
-	return inputLimit, outputLimit
-}
-
-// SetCurrentModel sets the current model with provider info
-func (s *Store) SetCurrentModel(modelID string, provider Name, authMethod AuthMethod) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.data.Current = &CurrentModelInfo{
+	current := &CurrentModelInfo{
 		ModelID:    modelID,
 		Provider:   provider,
 		AuthMethod: authMethod,
 	}
-	return s.save()
+	if s.data.Current != nil && s.projectPath != "" {
+		return s.saveProjectModel(current)
+	}
+
+	return atomicfile.WithLock(s.path+".lock", func() error {
+		// Recheck first-run scope after waiting for another store's write.
+		if err := s.loadLocked(); err != nil {
+			return err
+		}
+		if s.data.Current != nil && s.projectPath != "" {
+			return s.saveProjectModel(current)
+		}
+		if err := s.saveUserModelLocked(current); err != nil {
+			return err
+		}
+		if s.projectCurrent != nil {
+			return s.saveProjectModel(nil)
+		}
+		return nil
+	})
 }
 
-// GetCurrentModel returns the current model info
-func (s *Store) GetCurrentModel() *CurrentModelInfo {
+// SetUserDefaultModel changes only the user default, preserving any project override.
+func (s *Store) SetUserDefaultModel(modelID string, provider ProviderID, authMethod AuthMethod) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.saveUserModel(&CurrentModelInfo{ModelID: modelID, Provider: provider, AuthMethod: authMethod})
+}
+
+// saveUserModel preserves the latest user metadata. Caller holds the store lock.
+func (s *Store) saveUserModel(current *CurrentModelInfo) error {
+	return atomicfile.WithLock(s.path+".lock", func() error {
+		return s.saveUserModelLocked(current)
+	})
+}
+
+// saveUserModelLocked requires both the store mutex and the file lock.
+func (s *Store) saveUserModelLocked(current *CurrentModelInfo) error {
+	var next storeData
+	if err := atomicfile.ReadJSON(s.path, &next); err != nil {
+		return err
+	}
+	next.Current = current
+	if err := atomicfile.WriteJSON(s.path, next, 0o644); err != nil {
+		return err
+	}
+	s.data = next
+	s.initMaps()
+	return nil
+}
+
+// UserDefaultModel returns a copy of the loaded user default, or nil.
+func (s *Store) UserDefaultModel() *CurrentModelInfo {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
-	return s.data.Current
+	if s.data.Current == nil {
+		return nil
+	}
+	current := *s.data.Current
+	return &current
 }
 
-// GetSearchProvider returns the current search provider name
-func (s *Store) GetSearchProvider() string {
+// HasProjectModel reports whether a loaded project override is effective.
+func (s *Store) HasProjectModel() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.projectCurrent != nil
+}
+
+// saveProjectModel commits memory only after persistence succeeds. Caller locks.
+func (s *Store) saveProjectModel(current *CurrentModelInfo) error {
+	var existing modelSelection
+	if err := atomicfile.ReadJSON(s.projectPath, &existing); err != nil {
+		return err
+	}
+	if err := atomicfile.WriteJSON(s.projectPath, modelSelection{Current: current}, 0o644); err != nil {
+		return err
+	}
+	s.projectCurrent = current
+	return nil
+}
+
+// CurrentModel returns the project model, falling back to the user default.
+func (s *Store) CurrentModel() *CurrentModelInfo {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	current := s.projectCurrent
+	if current == nil {
+		current = s.data.Current
+	}
+	if current == nil {
+		return nil
+	}
+	copy := *current
+	return &copy
+}
+
+// SearchProvider returns the chosen web-search backend, or "" for the default.
+func (s *Store) SearchProvider() string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -464,7 +439,7 @@ func (s *Store) GetSearchProvider() string {
 	return *s.data.SearchProvider
 }
 
-// SetSearchProvider sets the search provider
+// SetSearchProvider records the web-search backend to use.
 func (s *Store) SetSearchProvider(name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -473,50 +448,9 @@ func (s *Store) SetSearchProvider(name string) error {
 	return s.save()
 }
 
-// SetTokenLimit sets custom token limits for a model.
-// It also updates the model cache so subsequent model listings reflect these limits.
-func (s *Store) SetTokenLimit(modelID string, inputLimit, outputLimit int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.ensureMapsInitialized()
-	s.data.TokenLimits[modelID] = tokenLimitOverride{
-		InputTokenLimit:  inputLimit,
-		OutputTokenLimit: outputLimit,
-	}
-
-	// Update the model cache entry so model listings show the limits.
-	// We copy the slice before modifying to avoid mutating arrays shared with
-	// callers that received a slice from GetCachedModels.
-	for key, cache := range s.data.Models {
-		modified := false
-		for _, m := range cache.Models {
-			if m.ID == modelID {
-				modified = true
-				break
-			}
-		}
-		if !modified {
-			continue
-		}
-		newModels := make([]ModelInfo, len(cache.Models))
-		copy(newModels, cache.Models)
-		for i := range newModels {
-			if newModels[i].ID == modelID {
-				newModels[i].InputTokenLimit = inputLimit
-				newModels[i].OutputTokenLimit = outputLimit
-			}
-		}
-		cache.Models = newModels
-		s.data.Models[key] = cache
-	}
-
-	return s.save()
-}
-
-// GetThinkingEffort returns the persisted thinking effort for modelID,
+// ThinkingEffort returns the persisted thinking effort for modelID,
 // or "" when no preference has been saved (fall back to provider default).
-func (s *Store) GetThinkingEffort(modelID string) string {
+func (s *Store) ThinkingEffort(modelID string) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.data.ThinkingEfforts[modelID]
@@ -528,25 +462,13 @@ func (s *Store) SetThinkingEffort(modelID, effort string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.ensureMapsInitialized()
+	s.initMaps()
 	if effort == "" {
 		delete(s.data.ThinkingEfforts, modelID)
 	} else {
 		s.data.ThinkingEfforts[modelID] = effort
 	}
 	return s.save()
-}
-
-// GetTokenLimit returns custom token limits for a model
-func (s *Store) GetTokenLimit(modelID string) (inputLimit, outputLimit int, ok bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	override, exists := s.data.TokenLimits[modelID]
-	if !exists {
-		return 0, 0, false
-	}
-	return override.InputTokenLimit, override.OutputTokenLimit, true
 }
 
 // CustomProvider returns the stored custom provider config, or nil when the

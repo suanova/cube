@@ -55,9 +55,7 @@ triaging issues, or helping others in discussions all count.
   - Report bugs and comment on issues.
   - Submit pull requests.
   - Improve documentation.
-  - Answer questions in
-    [Discussions](https://github.com/suanova/cube/discussions).
-  - Test releases and review other contributors' PRs.
+  - Test releases, answer questions, and review other contributors' pull requests.
 - Privileges:
   - Eligible to become a Reviewer.
 
@@ -84,8 +82,8 @@ Contributor, plus:
 - Requirements:
   - A track record of multiple non-trivial merged PRs in the area.
   - Demonstrated knowledge of the relevant packages and of the
-    [dependency rules](docs/reference/dependency-rules.md) and
-    [design principles](docs/design/principles.md).
+    [dependency rules](docs/operations/dependency-rules.md) and
+    [design principles](docs/concepts/principles.md).
   - Timely, constructive reviews.
 - Privileges:
   - Their review is a strong signal toward merging a change in their area.
@@ -210,9 +208,7 @@ through the same nomination process that first added them.
 ## Contact
 
 For questions about the contributor ladder, mentorship, or moving up a
-rung, start a thread in
-[Discussions](https://github.com/suanova/cube/discussions) or reach out to
-the Maintainers listed in the [`OWNERS`](OWNERS) file. For conduct
+rung, reach out to the Maintainers listed in [`OWNERS`](OWNERS). For conduct
 concerns see the [Code of Conduct](CODE_OF_CONDUCT.md); for security issues
 see [`SECURITY.md`](SECURITY.md).
 

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/genai-io/san/internal/confdir"
+	"github.com/genai-io/san/internal/infra/confdir"
 	"github.com/genai-io/san/internal/persona"
 )
 
@@ -439,6 +439,8 @@ func buildBinary(t *testing.T) string {
 	t.Helper()
 	bin := filepath.Join(t.TempDir(), "cube-test")
 	cmd := exec.Command("go", "build", "-o", bin, "./cmd/cube")
+	// Match the release/CI prebuild, even when the parent coverage test enables CGO.
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
 	cmd.Dir = projectRoot(t)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -475,8 +477,8 @@ func filteredEnv(removeKeys ...string) []string {
 	var env []string
 	for _, kv := range os.Environ() {
 		key := kv
-		if idx := strings.Index(kv, "="); idx >= 0 {
-			key = kv[:idx]
+		if before, _, ok := strings.Cut(kv, "="); ok {
+			key = before
 		}
 		if !remove[key] {
 			env = append(env, kv)

@@ -10,12 +10,35 @@ import (
 	"testing"
 	"time"
 
+	"github.com/genai-io/san/internal/core"
+	"github.com/genai-io/san/internal/infra/shell"
 	"github.com/genai-io/san/internal/task"
+	"github.com/genai-io/san/internal/tool"
 	"github.com/genai-io/san/internal/tool/toolresult"
+	"github.com/genai-io/sdk-go/pkg/agent"
+	"github.com/genai-io/sdk-go/pkg/ai"
 )
 
+func TestAdaptedBashSeparatesErrorFromOutput(t *testing.T) {
+	cwd := t.TempDir()
+	adapted := tool.AdaptTool(bashTool(t), core.ToolSchema{Name: "Bash"}, func() string { return cwd })
+	result, err := adapted.Run(context.Background(), ai.ToolCall{
+		Name: "Bash", Input: `{"command":"printf 'partial output\\n'; exit 7"}`,
+	})
+	if err == nil || err.Error() != "exit code 7" {
+		t.Fatalf("error = %v, want concise exit code without command output", err)
+	}
+	if got := agent.ResultText(result, err); got != "partial output\n\nError: exit code 7" {
+		t.Fatalf("model result = %q, want full output and failure reason", got)
+	}
+	details, ok := result.Details.(toolresult.BashDetails)
+	if !ok || details.LineCount != 1 || details.Error != "exit code 7" {
+		t.Fatalf("display details lost: %#v", result.Details)
+	}
+}
+
 func TestBashFailurePreservesStructuredDisplayDetails(t *testing.T) {
-	result := (&BashTool{}).ExecuteApproved(context.Background(), map[string]any{
+	result := bashTool(t).ExecuteApproved(context.Background(), map[string]any{
 		"command": "printf 'line one\\nline two\\n'; printf 'stderr\\n' >&2; exit 7",
 	}, t.TempDir())
 	if result.Success {
@@ -37,7 +60,7 @@ func TestBashFailurePreservesStructuredDisplayDetails(t *testing.T) {
 }
 
 func TestBashFailureWithoutOutputHasZeroDisplayLines(t *testing.T) {
-	result := (&BashTool{}).ExecuteApproved(context.Background(), map[string]any{
+	result := bashTool(t).ExecuteApproved(context.Background(), map[string]any{
 		"command": "exit 3",
 	}, t.TempDir())
 	if result.Success {
@@ -59,7 +82,7 @@ func TestBashToolTracksChangedDirectory(t *testing.T) {
 		t.Fatalf("MkdirAll() error = %v", err)
 	}
 
-	result := (&BashTool{}).ExecuteApproved(context.Background(), map[string]any{
+	result := bashTool(t).ExecuteApproved(context.Background(), map[string]any{
 		"command": "cd subdir",
 	}, cwd)
 	if !result.Success {
@@ -89,16 +112,16 @@ func TestBackgroundBashReportsProcessGroupStopCommands(t *testing.T) {
 		t.Skip("Windows does not provide Bash process-group control")
 	}
 	task.Initialize(task.Options{})
-	t.Cleanup(task.ResetDefaultTracker)
+	t.Cleanup(task.ResetDefault)
 	t.Cleanup(func() {
 		for _, bgTask := range task.Default().ListRunning() {
 			_ = task.Default().Kill(bgTask.GetID())
 		}
 	})
 
-	result := (&BashTool{}).ExecuteApproved(context.Background(), map[string]any{
-		"command":           "sleep 60",
-		"run_in_background": true,
+	result := bashTool(t).ExecuteApproved(context.Background(), map[string]any{
+		"command":        "sleep 60",
+		"execution_mode": shellBackgroundJob,
 	}, t.TempDir())
 	if !result.Success {
 		t.Fatalf("background Bash failed: %s", result.Error)
@@ -126,7 +149,7 @@ func TestBackgroundBashReportsProcessGroupStopCommands(t *testing.T) {
 	if !ok {
 		t.Fatalf("task %v not registered", background["taskId"])
 	}
-	stop := (&BashTool{}).ExecuteApproved(context.Background(), map[string]any{
+	stop := bashTool(t).ExecuteApproved(context.Background(), map[string]any{
 		"command": fmt.Sprintf("kill -TERM -- -%d", background["processGroupId"]),
 	}, t.TempDir())
 	if !stop.Success {
@@ -138,4 +161,15 @@ func TestBackgroundBashReportsProcessGroupStopCommands(t *testing.T) {
 	if got := bgTask.GetStatus().Status; got != task.StatusStopped {
 		t.Fatalf("background task status = %s, want %s", got, task.StatusStopped)
 	}
+}
+
+// bashTool runs commands under bash whatever the platform default is; Windows
+// defaults to PowerShell, so these bash-syntax tests need Git Bash there.
+func bashTool(t *testing.T) *ShellTool {
+	t.Helper()
+	path, ok := shell.BashPath()
+	if !ok {
+		t.Skip("no bash on this machine")
+	}
+	return &ShellTool{shell: shell.Shell{Kind: shell.ShellBash, Path: path}}
 }

@@ -13,18 +13,18 @@ func userSettingsFile(home string) string {
 	return filepath.Join(home, ".cube", "settings.json")
 }
 
-// TestUpdateSelfLearnAtPersistsDisable guards the regression where disabling
-// an arm via /config was silently dropped. UpdateSelfLearnAt used to route
+// TestUpdateAutoSkillAtPersistsDisable guards the regression where disabling
+// an arm via /config was silently dropped. UpdateAutoSkillAt used to route
 // through the OR-merge save path, so once an arm was enabled on disk it
 // could never be turned off (false || true = true). The off-toggle must now
 // persist.
-func TestUpdateSelfLearnAtPersistsDisable(t *testing.T) {
+func TestUpdateAutoSkillAtPersistsDisable(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	file := userSettingsFile(home)
 
-	read := func() SelfLearnSettings {
+	read := func() AutoSkillSettings {
 		t.Helper()
 		data, err := os.ReadFile(file)
 		if err != nil {
@@ -34,27 +34,61 @@ func TestUpdateSelfLearnAtPersistsDisable(t *testing.T) {
 		if err := json.Unmarshal(data, &d); err != nil {
 			t.Fatalf("unmarshal user settings: %v", err)
 		}
-		return d.SelfLearn
+		return d.AutoSkill
 	}
 
-	if err := UpdateSelfLearnAt(SelfLearnSettings{
-		Memory: SelfLearnMemory{Enabled: true},
-		Skills: SelfLearnSkills{}, // all actions allowed → skills active
-	}, true); err != nil {
+	if err := UpdateAutoSkillAt(AutoSkillSettings{
+		Skills: AutoSkillPermissions{}, // all actions allowed → skills active
+	}, ScopeUser); err != nil {
 		t.Fatalf("enable: %v", err)
 	}
-	if sl := read(); !sl.Memory.Enabled || !sl.Skills.Active() {
-		t.Fatalf("after enable, want both on, got %+v", sl)
+	if sl := read(); !sl.Skills.Active() {
+		t.Fatalf("after enable, want skills on, got %+v", sl)
 	}
 
-	if err := UpdateSelfLearnAt(SelfLearnSettings{
-		Memory: SelfLearnMemory{Enabled: false},
-		Skills: SelfLearnSkills{DenyCreate: true, DenyUpdate: true, DenyDelete: true}, // all denied → off
-	}, true); err != nil {
+	if err := UpdateAutoSkillAt(AutoSkillSettings{
+		Skills: AutoSkillPermissions{DenyCreate: true, DenyUpdate: true, DenyDelete: true}, // all denied → off
+	}, ScopeUser); err != nil {
 		t.Fatalf("disable: %v", err)
 	}
-	if sl := read(); sl.Memory.Enabled || sl.Skills.Active() {
+	if sl := read(); sl.Skills.Active() {
 		t.Fatalf("disable was dropped (OR-merge regression): %+v", sl)
+	}
+}
+
+func TestUpdateAutoSkillAtSyncsSkillUpdate(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	file := userSettingsFile(home)
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(`{}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	denied := AutoSkillPermissions{DenyCreate: true, DenyUpdate: true, DenyDelete: true}
+	for _, tc := range []struct {
+		name    string
+		cfg     AutoSkillSettings
+		enabled bool
+	}{
+		{"off", AutoSkillSettings{Skills: denied}, false},
+		{"skills", AutoSkillSettings{}, true},
+		{"off again", AutoSkillSettings{Skills: denied}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := UpdateAutoSkillAt(tc.cfg, ScopeUser); err != nil {
+				t.Fatal(err)
+			}
+			d, err := NewLoader().LoadFile(file)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := New(d).SkillUpdate(); got != tc.enabled {
+				t.Fatalf("SkillUpdate = %v, want %v", got, tc.enabled)
+			}
+		})
 	}
 }
 
@@ -92,9 +126,9 @@ func TestUpdateLastOperationMode(t *testing.T) {
 	}
 }
 
-// TestUpdateSelfLearnAtPreservesOtherSettings confirms replacing the
-// selfLearn block leaves unrelated settings in the same file intact.
-func TestUpdateSelfLearnAtPreservesOtherSettings(t *testing.T) {
+// TestUpdateAutoSkillAtPreservesOtherSettings confirms replacing the
+// autoSkill block leaves unrelated settings in the same file intact.
+func TestUpdateAutoSkillAtPreservesOtherSettings(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -103,11 +137,11 @@ func TestUpdateSelfLearnAtPreservesOtherSettings(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(file, []byte(`{"model":"claude-x","theme":"dark"}`), 0o644); err != nil {
+	if err := os.WriteFile(file, []byte(`{"model":"claude-x","theme":"dark","disabledTools":{"ReviewSkill":true,"Bash":true}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	if err := UpdateSelfLearnAt(SelfLearnSettings{Memory: SelfLearnMemory{Enabled: true}}, true); err != nil {
+	if err := UpdateAutoSkillAt(AutoSkillSettings{Strategy: "custom"}, ScopeUser); err != nil {
 		t.Fatalf("update: %v", err)
 	}
 
@@ -122,7 +156,10 @@ func TestUpdateSelfLearnAtPreservesOtherSettings(t *testing.T) {
 	if d.Model != "claude-x" || d.Theme != "dark" {
 		t.Fatalf("unrelated settings clobbered: model=%q theme=%q", d.Model, d.Theme)
 	}
-	if !d.SelfLearn.Memory.Enabled {
-		t.Fatalf("selfLearn not written: %+v", d.SelfLearn)
+	if d.AutoSkill.Strategy != "custom" {
+		t.Fatalf("selfLearn not written: %+v", d.AutoSkill)
+	}
+	if d.SkillUpdate == nil || !*d.SkillUpdate || !d.DisabledTools["Bash"] {
+		t.Fatalf("SkillUpdate should be true without changing other tools: enabled=%v disabledTools=%+v", d.SkillUpdate, d.DisabledTools)
 	}
 }

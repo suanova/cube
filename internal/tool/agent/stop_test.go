@@ -11,13 +11,12 @@ import (
 
 func TestAgentStopCancelsRunningAgent(t *testing.T) {
 	task.Initialize(task.Options{})
-	t.Cleanup(task.ResetDefaultTracker)
+	t.Cleanup(task.ResetDefault)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	agentTask := task.NewAgentTask("task-stop-1", "Explore Worker", "Long task", ctx, cancel)
-	task.Default().RegisterTask(agentTask)
+	agentTask := task.Default().CreateAgentTask("task-stop-1", "Explore Worker", "Long task", ctx, cancel)
 	defer task.Default().Remove("task-stop-1")
 	go func() {
 		<-ctx.Done()
@@ -45,16 +44,15 @@ func TestAgentStopCancelsRunningAgent(t *testing.T) {
 	}
 }
 
-func TestAgentStopRejectsCompletedAgent(t *testing.T) {
+func TestAgentStopClosesCompletedAgent(t *testing.T) {
 	task.Initialize(task.Options{})
-	t.Cleanup(task.ResetDefaultTracker)
+	t.Cleanup(task.ResetDefault)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	agentTask := task.NewAgentTask("task-stop-2", "Explore Worker", "Done task", ctx, cancel)
+	agentTask := task.Default().CreateAgentTask("task-stop-2", "Explore Worker", "Done task", ctx, cancel)
 	agentTask.Complete(nil)
-	task.Default().RegisterTask(agentTask)
 	defer task.Default().Remove("task-stop-2")
 
 	toolInst := NewAgentStopTool()
@@ -63,11 +61,11 @@ func TestAgentStopRejectsCompletedAgent(t *testing.T) {
 		"task_id": "task-stop-2",
 	}, ".")
 
-	if result.Success {
-		t.Fatal("expected failure for completed task")
+	if !result.Success || agentTask.GetStatus().Status != task.StatusStopped {
+		t.Fatalf("completed session was not stopped: %+v", result)
 	}
-	if !strings.Contains(result.Error, "already completed") {
-		t.Fatalf("unexpected error: %s", result.Error)
+	if _, err := agentTask.BeginAttempt("", context.Background(), func() {}); err == nil {
+		t.Fatal("explicitly stopped session restarted")
 	}
 }
 
@@ -86,7 +84,7 @@ func TestAgentStopRequiresTaskID(t *testing.T) {
 
 func TestAgentStopRejectsBashTask(t *testing.T) {
 	task.Initialize(task.Options{})
-	t.Cleanup(task.ResetDefaultTracker)
+	t.Cleanup(task.ResetDefault)
 
 	cmd := exec.Command("bash", "-c", "sleep 60")
 	if err := cmd.Start(); err != nil {
@@ -97,7 +95,7 @@ func TestAgentStopRejectsBashTask(t *testing.T) {
 		_ = cmd.Wait()
 	})
 
-	bashTask := task.Default().CreateBashTask(cmd, "sleep 60", "Long command", func() {})
+	bashTask := task.Default().CreateBashTask(context.Background(), cmd, "sleep 60", "Long command", func() {})
 	defer task.Default().Remove(bashTask.GetID())
 
 	result := NewAgentStopTool().Execute(context.Background(), map[string]any{
@@ -109,5 +107,24 @@ func TestAgentStopRejectsBashTask(t *testing.T) {
 	}
 	if !strings.Contains(result.Error, "stop its process group with Bash") {
 		t.Fatalf("unexpected error: %s", result.Error)
+	}
+}
+
+// A host-owned pool (ACP, headless) must be the one AgentStop acts on.
+func TestAgentStopUsesSessionTaskPool(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool := task.NewRunSet()
+	worker := pool.CreateAgentTask("task-stop-pool", "Explore Worker", "Long task", ctx, cancel)
+	go func() {
+		<-ctx.Done()
+		worker.Complete(ctx.Err())
+	}()
+	if _, found := task.Default().Get("task-stop-pool"); found {
+		t.Fatal("session task leaked into the default pool")
+	}
+	result := NewAgentStopTool().Execute(task.WithRunSet(context.Background(), pool), map[string]any{"task_id": "task-stop-pool"}, ".")
+	if !result.Success || worker.IsRunning() {
+		t.Fatalf("stop ignored the session pool: %+v", result)
 	}
 }

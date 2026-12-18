@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/genai-io/san/internal/infra/atomicfile"
 	"github.com/genai-io/san/internal/tool"
 	"github.com/genai-io/san/internal/tool/perm"
 	"github.com/genai-io/san/internal/tool/toolresult"
@@ -61,7 +62,7 @@ func (t *WriteTool) PreparePermission(ctx context.Context, params map[string]any
 		diffMeta = perm.GeneratePreview(filePath, content, true)
 	} else {
 		// Overwriting: the model must hold a current view of what it destroys.
-		if err := requireCurrentView(filePath); err != nil {
+		if err := requireCurrentView(filePath, ctx); err != nil {
 			return nil, &tool.ToolError{Message: err.Error()}
 		}
 		// Existing file: generate actual diff to show what will change
@@ -103,12 +104,6 @@ func (t *WriteTool) ExecuteApproved(ctx context.Context, params map[string]any, 
 		filePath = filepath.Join(cwd, filePath)
 	}
 
-	// Create parent directories if needed
-	dir := filepath.Dir(filePath)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return toolresult.NewErrorResult(t.Name(), "failed to create directory: "+err.Error())
-	}
-
 	// Check if file exists (for status message)
 	_, statErr := os.Stat(filePath)
 	isNewFile := os.IsNotExist(statErr)
@@ -117,7 +112,7 @@ func (t *WriteTool) ExecuteApproved(ctx context.Context, params map[string]any, 
 	// model to hold a current view, and the result carries a diff against it.
 	oldContent := ""
 	if !isNewFile {
-		if err := requireCurrentView(filePath); err != nil {
+		if err := requireCurrentView(filePath, ctx); err != nil {
 			return toolresult.NewErrorResult(t.Name(), err.Error())
 		}
 		old, readErr := os.ReadFile(filePath)
@@ -127,26 +122,15 @@ func (t *WriteTool) ExecuteApproved(ctx context.Context, params map[string]any, 
 		oldContent = string(old)
 	}
 
-	// Get optional mode parameter (default 0644).
-	// Clamp to valid permission bits — JSON numbers are decimal, so an LLM
-	// sending 755 would otherwise become octal 01363 (setgid + wrong perms).
-	mode := os.FileMode(tool.GetInt(params, "mode", 0o644)) & 0o7777
-
-	// Write file
-	if err := os.WriteFile(filePath, []byte(content), mode); err != nil {
+	// A new file gets 0644 less the umask; an existing one keeps its mode.
+	if err := atomicfile.WriteFile(filePath, []byte(content), 0o644); err != nil {
 		return toolresult.NewErrorResult(t.Name(), "failed to write file: "+err.Error())
 	}
-	recordFileWritten(filePath)
+	RecordFileWritten(filePath, ctx)
 
 	duration := time.Since(start)
 
-	// Count lines
-	lineCount := 1
-	for _, c := range content {
-		if c == '\n' {
-			lineCount++
-		}
-	}
+	lineCount := countLines(content)
 
 	// The notes ride the result because models weigh fresh tool results over
 	// schema text: suppress the verify-read reflex, and steer the next
