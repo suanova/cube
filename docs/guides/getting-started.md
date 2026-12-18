@@ -55,12 +55,13 @@ for Anthropic). Supported providers and the env var each one reads:
 
 You can also set them in `.env` or `~/.cube/providers.json`.
 
-At startup, variables defined in the launch directory's `.env` override inherited
-shell values for Cube and its child processes. Variables not in the file keep their
-inherited values. This includes endpoints such as `JIRA_BASE_URL`, proxies, and
-certificate settings: check where requests will go before using your credentials.
-For a Git-tracked `.env`, trust the workspace and restart Cube to load it. An
-untracked (including gitignored) `.env` or one outside Git loads at startup.
+At startup, variables defined in a trusted launch directory's `.env` override
+inherited shell values for Cube and its child processes, except
+`CUBE_TRUST_WORKSPACE`. Variables not in the file keep their inherited values.
+This includes endpoints such as `JIRA_BASE_URL`, proxies, and certificate
+settings: check where requests will go before trusting a directory. Any `.env`
+outside your home directory requires workspace trust before Cube loads it;
+running `/trust` (or approving the trust prompt) loads it immediately.
 
 Two providers take a subscription instead of a key: **ChatGPT Subscription**
 (OpenAI) and **Copilot Subscription** (GitHub Copilot). Pick either in
@@ -87,10 +88,11 @@ approve once, `A` to approve-all for this session.
 | Approve all pending of this kind | `A` |
 | Reject pending tool call | `N` |
 | Toggle permission mode | `Shift+Tab` |
+| Paste clipboard (image or text) | `Ctrl+V` (macOS / Linux), `Alt+V` (Windows / WSL) |
 | Expand tool details | `Ctrl+O` |
 | Cancel in-flight turn | `Ctrl+C` |
 | Exit | `Ctrl+D` or `/exit` |
-| List all slash commands | `/help` |
+| List commands, skills and keys | `/help` |
 | Switch model | `/models` |
 | Switch persona | `/persona` |
 | Save / resume session | `cube --continue`, `cube --resume` |

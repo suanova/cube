@@ -5,7 +5,7 @@ Cube keeps the start of each request unchanged when it can, so the provider can 
 ## Principles
 
 - **Keep the prefix predictable.** The same inputs should produce the same text and order. Don't reorder tools or rewrite old messages on a no-op reload.
-- **Send details when needed.** Keep `AGENTS.md` to rules and pointers, and load skill bodies on demand. [Auto Memory Asides](auto-memory.md#index-preview) keep the `MEMORY.md` preview and lookups out of the main conversation; only selected note previews reach the main model.
+- **Send details when needed.** Keep `AGENTS.md` to rules and pointers, load skill bodies on demand, and point to materialized Cube docs (`~/.cube/docs`) in `<docs>` so guides are read only when asked about Cube itself. [Auto Memory Asides](auto-memory.md#index-preview) keep the `MEMORY.md` preview and lookups out of the main conversation; only selected note previews reach the main model.
 - **Keep permissions live.** A schema tells the model what it can ask for, not what it may execute. Check permissions at execution time.
 
 [Asides](aside.md#context-and-caching) follow these rules whether they reuse the main conversation's prefix or build their own request.
@@ -15,10 +15,10 @@ Cube keeps the start of each request unchanged when it can, so the provider can 
 | Request field | What goes in it |
 |---|---|
 | `tools` | Schemas for the tools Cube advertises, including enabled MCP tools. |
-| `system` | **Agent instructions** first: identity, behavior, and Cube's rules. Then the **execution environment**: working directory, date, platform, and shell. A Persona can add guidance but cannot remove Cube's base rules. |
-| `messages` | User input, assistant replies, tool results, and reminders such as project instructions, skill descriptions, or recalled note previews. |
+| `system` | **Agent instructions** (identity, behavior, Cube's rules) and the **static environment** (platform, shell). A Persona can add guidance but cannot remove Cube's base rules. |
+| `messages` | User input, assistant replies, tool results, and reminders (volatile `date`/`cwd`, project instructions, skill descriptions, recalled note previews). |
 
-A working directory change updates the environment without rewriting the agent instructions. Check the live Git branch and working tree on demand rather than freezing them in the prompt. The environment doesn't yet have a separate cache entry: sdk-go serializes the Anthropic system prompt as one block. Anthropic caches prefixes in `tools → system → messages` order. Changing a tool schema can invalidate the rest of the prefix; changing the environment can invalidate the system block. A cache breakpoint after the agent instructions needs SDK support. Use `cache_read` to verify reuse.
+In main sessions, `date` and `cwd` travel as `environment` reminders rather than in `system`, so directory changes and midnight rollovers do not invalidate the cached prefix (subagents still carry them in their own `system`). Check Git branch and status on demand. Anthropic caches prefixes in `tools → system → messages` order: changing a tool schema can invalidate the rest. Use `cache_read` to verify reuse.
 
 ## Reminders and hot reload
 
@@ -34,7 +34,7 @@ On reload, unchanged reminder text isn't appended again. A new value supersedes 
 summarize dialogue → commit context.compact → replace active messages → continue
 ```
 
-Auto-compact can run near the [context limit](token-limits.md) or after a provider rejects an oversized request. It sends the summary and fresh reminders as separate blocks before continuing. With manual `/compact`, the next user input continues from the summary.
+Auto-compact can run near the [context limit](token-limits.md) or after a provider rejects an oversized request. It keeps up to 20k tokens (capped at a quarter of the effective compaction budget) of the newest complete turns verbatim, summarizes only the older prefix with prompt-cache writes disabled, and attaches fresh reminders before continuing. Subsequent compactions merge new turns incrementally against `<previous-summary>` rather than re-summarizing older summaries as plain user text, isolate any split-turn prefix into `<current-turn-prefix>`, accumulate deterministic `<read-files>` / `<modified-files>` footprints across compactions, and reject truncated (`max_tokens`) or tool-calling summary responses before committing. When no clean turn boundary leaves enough older messages to summarize, it compacts the full conversation. Manual `/compact` summarizes the full conversation so the next user input starts from the summary.
 
 The full transcript stays intact. Resume loads only the active messages, adds any missing or changed reminders, and doesn't rerun old tools. The TUI reports changes to recorded agent instructions, not environment-only changes.
 

@@ -12,7 +12,7 @@ import (
 func BenchmarkSessionDisplay(b *testing.B) {
 	for _, size := range []int{64, 16384} {
 		b.Run(fmt.Sprintf("bytes=%d", size), func(b *testing.B) {
-			projection, err := ReplayEventBatches(testSession, projectionBenchmarkBatches(1001, size), EventValidationContext{})
+			projection, err := ReplayEventBatches(testSession, projectionBenchmarkBatches(1001, size))
 			if err != nil {
 				b.Fatal(err)
 			}
@@ -77,7 +77,7 @@ func BenchmarkSessionLifecycle(b *testing.B) {
 						if !reflect.DeepEqual(projection.Messages(), messages) {
 							b.Fatal("fork changed the committed history")
 						}
-						if err := store.Delete(b.Context(), child.ID()); err != nil {
+						if err := store.Delete(b.Context(), child.ID(), DeleteOptions{}); err != nil {
 							b.Fatal(err)
 						}
 					}

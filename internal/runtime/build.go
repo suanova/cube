@@ -3,14 +3,18 @@ package runtime
 import (
 	"context"
 	"fmt"
-	"strings"
+	"os"
+	"path/filepath"
 	"time"
 
+	"github.com/genai-io/san/docs"
 	"github.com/genai-io/san/internal/core"
 	"github.com/genai-io/san/internal/core/system"
 	"github.com/genai-io/san/internal/hook"
+	"github.com/genai-io/san/internal/infra/confdir"
 	"github.com/genai-io/san/internal/infra/filecache"
-	"github.com/genai-io/san/internal/infra/proc"
+	"github.com/genai-io/san/internal/infra/log"
+	"github.com/genai-io/san/internal/infra/shell"
 	"github.com/genai-io/san/internal/llm"
 	"github.com/genai-io/san/internal/plugin"
 	"github.com/genai-io/san/internal/runtime/reminder"
@@ -18,10 +22,11 @@ import (
 	"github.com/genai-io/san/internal/setting"
 	"github.com/genai-io/san/internal/skill"
 	"github.com/genai-io/san/internal/task"
-	"github.com/genai-io/san/internal/todo"
 	"github.com/genai-io/san/internal/tool"
 	"github.com/genai-io/san/internal/tool/fs"
 	sdkagent "github.com/genai-io/sdk-go/pkg/agent"
+	"github.com/genai-io/sdk-go/pkg/ai"
+	"go.uber.org/zap"
 )
 
 // BuildParams contains all values needed to construct a core.Agent.
@@ -53,21 +58,17 @@ type BuildParams struct {
 	MCPTools      []core.Tool
 	NativeTools   []core.Tool     // host-owned tools, subject to the same permission gate
 	Tasks         *task.RunSet    // nil retains the native default
-	Tracker       *todo.Store     // nil leaves the task-tracker tools unavailable
 	Skills        *skill.Registry // nil retains the native default
 	Plugins       *plugin.Registry
 	PluginRoot    func() string // optional session-owned invocation scope
 
 	AutoMemory AutoMemoryConfig
+	// CompactionPolicy is read before inference; nil uses the default policy.
+	CompactionPolicy func() core.CompactionPolicy
 
 	// ShellDirHelp overrides cwd guidance without changing execution behavior.
 	// Empty keeps the default for hosts that apply directory changes.
 	ShellDirHelp string
-
-	// ExtraTools are caller-built conditional tool schemas appended to the
-	// toolset (e.g. the self-learning Evolve trigger, injected only when
-	// self-learning is active). Nil ⇒ no extra tools.
-	ExtraTools []core.ToolSchema
 
 	// PermissionRules and PermissionJudge are the two stages of the
 	// pre-execution permission gate: the rules stage applies the static rules
@@ -96,6 +97,7 @@ type BuildParams struct {
 	// OnEvent observes every agent lifecycle event synchronously, alongside
 	// outbox delivery. Used by the trace writer; nil leaves recording off.
 	OnEvent func(core.Event)
+	OnStep  func(context.Context)
 	// Recording owns native runtime and utility-call records. Application hosts
 	// always bind it; unrecorded embedders and focused tests may leave it nil.
 	Recording *session.Session
@@ -107,6 +109,9 @@ type BuildParams struct {
 	FileCache *filecache.Cache
 	// GroupRoster supplies the main session's current group reminder, if any.
 	GroupRoster func() string
+	// DocsDir points to Cube's materialized local docs directory (e.g. ~/.cube/docs)
+	// so main sessions can read Cube documentation on demand.
+	DocsDir string
 	// FileViews tracks read versions for Read-before-Edit/Write checks, not content.
 	// Hosts retain it across runtime rebuilds; nil uses the TUI's default views.
 	FileViews *fs.FileViews
@@ -117,13 +122,29 @@ type BuildParams struct {
 	ToolResponse func(callID string, response any)
 }
 
+// EnsureDocsDir materializes Cube's embedded documentation under ~/.cube/docs
+// and returns the directory path, or "" if the directory cannot be prepared.
+func EnsureDocsDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	dir := filepath.Join(confdir.Dir(home), "docs")
+	if err := docs.EnsureDir(dir); err != nil {
+		log.Logger().Warn("failed to materialize cube docs", zap.String("dir", dir), zap.Error(err))
+		return ""
+	}
+	return dir
+}
+
 // System returns the system prompt these params build. Exported so a caller
 // can inspect the prompt — its size, its sections — before any session exists;
 // buildAgent renders from this same function, so the two cannot drift.
 func (p BuildParams) System() core.System {
 	return system.Build(core.ScopeMain,
 		system.WithPersona(p.Persona),
-		system.WithEnvironment(system.Environment{Cwd: p.CWD, Shell: proc.DefaultShellName()}),
+		system.WithDocsDir(p.DocsDir),
+		system.WithEnvironment(system.Environment{Shell: shell.DefaultShellName()}),
 	)
 }
 
@@ -136,7 +157,6 @@ func (p BuildParams) Schemas() []core.ToolSchema {
 		Disabled:     p.DisabledTools,
 		AgentCatalog: p.AgentCatalog,
 		ShellDirHelp: p.ShellDirHelp,
-		ExtraTools:   p.ExtraTools,
 	}).Tools()
 }
 
@@ -162,14 +182,18 @@ func (p BuildParams) addTools(tools *core.Tools) {
 	}
 }
 
-type buildOption func(*core.Config)
+type buildOption func(*core.Config, *llm.Client)
 
 func withoutOutbox() buildOption {
-	return func(cfg *core.Config) { cfg.OutboxBuf = -1 }
+	return func(cfg *core.Config, _ *llm.Client) { cfg.OutboxBuf = -1 }
 }
 
 func withRequestContext(appendContext func([]core.Message, bool) ([]core.Message, func() core.Event)) buildOption {
-	return func(cfg *core.Config) { cfg.Inference.AppendContext = appendContext }
+	return func(cfg *core.Config, _ *llm.Client) { cfg.Inference.AppendContext = appendContext }
+}
+
+func withClient(capture func(*llm.Client)) buildOption {
+	return func(_ *core.Config, c *llm.Client) { capture(c) }
 }
 
 func buildAgent(p BuildParams, opts ...buildOption) (core.Agent, *PermissionGate, error) {
@@ -194,6 +218,23 @@ func buildAgent(p BuildParams, opts ...buildOption) (core.Agent, *PermissionGate
 		cwdFunc = func() string { return cwd }
 	}
 
+	var providerName, transcriptPath string
+	if p.Provider != nil {
+		providerName = p.Provider.Name()
+	}
+	if p.Recording != nil {
+		transcriptPath = p.Recording.Path()
+	}
+	configDir, skillsDir := setting.UserEnvDirs()
+	runtimeMeta := setting.RuntimeEnvMeta{
+		SessionID:      p.SessionID,
+		Provider:       providerName,
+		Model:          p.ModelID,
+		TranscriptPath: transcriptPath,
+		ConfigDir:      configDir,
+		SkillsDir:      skillsDir,
+	}
+
 	schemas := p.Schemas()
 	var adaptOpts []tool.AdaptOption
 	toolContext := func(ctx context.Context) context.Context {
@@ -214,11 +255,11 @@ func buildAgent(p BuildParams, opts ...buildOption) (core.Agent, *PermissionGate
 			}
 			ctx = fs.WithShellEnvProvider(ctx, plugin.PluginEnv)
 		}
+		meta := runtimeMeta
+		meta.ProjectDir = cwdFunc()
+		ctx = fs.AppendShellEnv(ctx, setting.RuntimeEnv(meta)...)
 		if p.Skills != nil {
 			ctx = skill.WithRegistry(ctx, p.Skills)
-		}
-		if p.Tracker != nil {
-			ctx = todo.WithStore(ctx, p.Tracker)
 		}
 		if p.FileViews != nil {
 			return fs.WithFileViews(ctx, p.FileViews)
@@ -262,18 +303,63 @@ func buildAgent(p BuildParams, opts ...buildOption) (core.Agent, *PermissionGate
 	cache := p.FileCache
 	compactFunc := func(ctx context.Context, msgs []core.Message) (core.Compaction, error) {
 		scope := p.Recording.Completion(session.PurposeCompaction)
-		result := scope.Compaction("")
-		text := core.BuildCompactionText(msgs)
-		resp, err := compactClient.Complete(ctx, system.CompactPrompt(), []core.Message{core.UserMessage(text, nil)}, nil, core.CompactMaxTokens, scope.Admission())
+		budget := client.ContextBudget()
+		threshold := client.CompactionThresholdFunc(p.CompactionPolicy)()
+		keepBudget := budget
+		if threshold > 0 && (keepBudget == 0 || threshold < keepBudget) {
+			keepBudget = threshold
+		}
+		keep := core.KeepRecentTokens
+		if keepBudget > 0 {
+			keep = min(keep, keepBudget/4)
+		}
+		toSummarize, kept, splitTurn := core.SplitTurnCompaction(msgs, keep)
+		var through uint64
+		var prevRead, prevMod []string
+		if p.Recording != nil {
+			snap := p.Recording.Snapshot()
+			if prev := snap.LastCompactionDetails(); prev != nil {
+				prevRead, prevMod = prev.ReadFiles, prev.ModifiedFiles
+			}
+			if len(kept) > 0 {
+				if cut, ok := snap.CompactionThrough(toSummarize, kept); ok {
+					through = cut
+				} else {
+					toSummarize, kept, splitTurn = msgs, nil, false
+				}
+			}
+		}
+		readFiles, modifiedFiles := core.TrackedFilesForCompaction(toSummarize, prevRead, prevMod)
+		var details *session.CompactDetails
+		if splitTurn || len(readFiles) > 0 || len(modifiedFiles) > 0 {
+			details = &session.CompactDetails{
+				ReadFiles:     readFiles,
+				ModifiedFiles: modifiedFiles,
+				SplitTurn:     splitTurn,
+			}
+		}
+		tokensBefore := (&ai.Request{Messages: msgs}).EstimateTokens()
+		result := scope.Compaction("", session.CompactionOptions{
+			Through:      through,
+			TokensBefore: tokensBefore,
+			Details:      details,
+		})
+		text, incremental := core.PrepareCompactionText(toSummarize, core.CompactionTextOptions{SplitTurn: splitTurn})
+		resp, err := compactClient.CompleteUncached(ctx, system.ResolveCompactPrompt(p.CompactionPolicy, incremental), []core.Message{core.UserMessage(text, nil)}, nil, core.CompactMaxTokens, scope.Admission())
 		if err != nil {
 			return result, err
 		}
-		summary := strings.TrimSpace(resp.Content.Text())
-		if summary == "" {
-			return result, fmt.Errorf("compaction produced empty summary")
+		summary, err := core.ValidateSummaryResponse(resp, "compaction")
+		if err != nil {
+			return result, err
 		}
-		budget := client.ContextBudget()
-		result.Summary = core.WithRecentRequests(summary, msgs, budget)
+		summary = core.WithTrackedFiles(summary, readFiles, modifiedFiles)
+		if len(kept) == 0 {
+			result.Summary = core.WithRecentRequests(summary, msgs, budget)
+		} else {
+			result.Summary = summary
+			result.Kept = kept
+		}
 		result.Reminders = postCompactReminders(cwdFunc(), cache, budget)
 		if p.Skills != nil {
 			result.Reminders = append(result.Reminders, reminder.WrapWithSource(p.Skills.PromptSection(), reminder.ProviderSkillsDirectory))
@@ -300,7 +386,7 @@ func buildAgent(p BuildParams, opts ...buildOption) (core.Agent, *PermissionGate
 			Options:       client.CallOptions,
 		},
 		Compaction: core.CompactionConfig{
-			Budget:    client.ContextBudget,
+			Budget:    client.CompactionThresholdFunc(p.CompactionPolicy),
 			Summarize: compactFunc,
 		},
 		System: sys,
@@ -310,12 +396,13 @@ func buildAgent(p BuildParams, opts ...buildOption) (core.Agent, *PermissionGate
 		},
 		ResultFilter: p.ResultFilter,
 		OnEvent:      p.OnEvent,
+		OnStep:       p.OnStep,
 
 		StreamFirstChunkTimeout: p.StreamFirstChunkTimeout,
 		StreamIdleTimeout:       p.StreamIdleTimeout,
 	}
 	for _, opt := range opts {
-		opt(&cfg)
+		opt(&cfg, client)
 	}
 	if p.recorder != nil {
 		cfg.InferenceAdmission = p.recorder.InferenceAdmission
@@ -345,6 +432,12 @@ func (p BuildParams) MemoryRecaller() Recaller {
 	return r
 }
 
+// environmentReminder formats volatile execution context (date, cwd) for
+// headless runs and post-compaction restoration.
+func environmentReminder(cwd string) string {
+	return reminder.WrapWithSource(reminder.FormatEnvironment(cwd, reminder.Today()), reminder.ProviderEnvironment)
+}
+
 // instructionReminders reads the same user and project instructions as the TUI.
 func instructionReminders(cwd string) []string {
 	user, project := system.FormatInstructions(system.LoadMemoryFiles(cwd))
@@ -355,10 +448,11 @@ func instructionReminders(cwd string) []string {
 }
 
 // postCompactReminders is what an automatic compaction re-attaches: the
-// instructions, and the files most recently read or edited when files is set —
-// as many as fit in a quarter of a known budget, so compaction still shrinks.
+// current environment, instructions, and the files most recently read or edited
+// when files is set — as many as fit in a quarter of a known budget, so
+// compaction still shrinks.
 func postCompactReminders(cwd string, files *filecache.Cache, budget int) []string {
-	reminders := instructionReminders(cwd)
+	reminders := append([]string{environmentReminder(cwd)}, instructionReminders(cwd)...)
 	if files == nil {
 		return reminders
 	}

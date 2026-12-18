@@ -1,7 +1,12 @@
 <div align="center">
-  <h1>&lt; CUBE ✦ /&gt;</h1>
+  <p>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/logo-lockup-dark.svg">
+      <img src="assets/logo-lockup-light.svg" alt="Cube" width="192">
+    </picture>
+  </p>
   <p><strong>Minimal overhead. Maximum agent.</strong></p>
-  <p>Lean context, native speed, open all the way down.</p>
+  <p>Open-source, model-agnostic AI terminal coding agent in one native Go binary — lean context, native speed, MCP, skills, and multi-agent workflows.</p>
   <p>
     <a href="https://github.com/suanova/cube/releases"><img src="https://img.shields.io/github/v/release/suanova/cube?style=flat-square" alt="Release"></a>
     <a href="docs/guides/getting-started.md"><img src="https://img.shields.io/badge/Getting%20Started-0d9488?style=flat-square" alt="Getting Started"></a>
@@ -110,10 +115,11 @@ These results are from upstream San, not measurements of Cube. The tests compare
 
 <sub>*Context overhead is system prompt + tool schemas on an empty first turn, measured separately on San v1.22.0 vs Claude Code v2.1.220 — see [method](docs/operations/benchmark.md#7-context-overhead-first-turn). All other rows are from the v1.13.2 / v2.1.112 run.</sub>
 
-Comparable feature sets — the gap is client-side overhead, not capability. [`docs/operations/benchmark.md`](docs/operations/benchmark.md)
+Comparable feature sets — the gap is client-side overhead, not capability. See the [full Cube vs Claude Code comparison](https://genai-io.github.io/san/vs-claude-code.html) and [`docs/operations/benchmark.md`](docs/operations/benchmark.md).
 
 ## Documentation
 
+- [Online docs](https://genai-io.github.io/san/docs.html) · [Supported models](https://genai-io.github.io/san/models.html) · [Cube vs Claude Code](https://genai-io.github.io/san/vs-claude-code.html) · [Blog](https://genai-io.github.io/san/blog.html) — browse rendered guides, model setup, blogs, and benchmark comparison on the web.
 - [Get started](docs/guides/getting-started.md) — install Cube and run your first session.
 - [Features](docs/features.md) · [Upstream San blog](docs/blogs/index.md) — browse capabilities or see them in use.
 - [Guides](docs/guides/index.md) — configure and extend Cube.

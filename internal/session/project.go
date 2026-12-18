@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/genai-io/san/internal/core"
 	"github.com/genai-io/san/internal/infra/atomicfile"
 	"github.com/genai-io/san/internal/infra/confdir"
 )
@@ -29,13 +30,68 @@ type projectFile struct {
 	Name    string `json:"name"`
 }
 
-// deriveProjectID names a project by what it is: its kind and canonical key (the
-// Git common directory, or the exact directory outside Git). The same place
-// always maps to the same ID, with no registry to lock, scan or reconcile; a
-// repository that moves is a new project.
+const maxProjectIDBytes = 200
+
+// deriveProjectID encodes the project's canonical path into a readable
+// plaintext directory name matching Pi's layout: --<encoded-path>--.
+// Inside Git, a trailing "/.git" is stripped so the main checkout and all
+// linked worktrees share one clean directory name (e.g.
+// --Users-alice-workspace-cube--). Long paths are capped below filesystem
+// NAME_MAX with a stable hash suffix.
 func deriveProjectID(kind, key string) string {
-	sum := sha256.Sum256([]byte(kind + "\x00" + key))
-	return hex.EncodeToString(sum[:12])
+	path := key
+	if kind == "git" && filepath.Base(path) == ".git" {
+		path = filepath.Dir(path)
+	}
+	path = strings.TrimLeft(path, `/\`)
+	encoded := strings.NewReplacer(
+		"/", "-",
+		`\`, "-",
+		":", "-",
+		"*", "-",
+		"?", "-",
+		`"`, "-",
+		"<", "-",
+		">", "-",
+		"|", "-",
+	).Replace(path)
+	if encoded == "" {
+		encoded = "root"
+	}
+	id := "--" + encoded + "--"
+	if len(id) > maxProjectIDBytes {
+		sum := sha256.Sum256([]byte(kind + "\x00" + key))
+		suffix := "-" + hex.EncodeToString(sum[:6]) + "--"
+		prefix := strings.TrimRight(core.UTF8Prefix(id, maxProjectIDBytes-len(suffix)), "-")
+		if !strings.HasPrefix(prefix, "--") {
+			prefix = "--" + strings.TrimLeft(prefix, "-")
+		}
+		id = prefix + suffix
+	}
+	return id
+}
+
+// ProjectDir returns the canonical project storage root (~/.cube/projects/--<id>--)
+// for cwd without creating directories or writing project.json. Git subdirectories
+// and linked worktrees resolve to the same main-repository folder.
+func ProjectDir(cwd string) string {
+	if strings.TrimSpace(cwd) == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return ""
+	}
+	root := confdir.MainRepoRoot(abs)
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return confdir.Dir(root)
+	}
+	kind, key := "directory", root
+	if _, err := os.Stat(filepath.Join(root, ".git")); err == nil {
+		kind, key = "git", filepath.Join(root, ".git")
+	}
+	return filepath.Join(confdir.Dir(home), "projects", deriveProjectID(kind, key))
 }
 
 func resolveProject(ctx context.Context, home, cwd string) (projectIdentity, error) {

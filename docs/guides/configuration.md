@@ -29,9 +29,14 @@ Choose a provider in `/models`. OpenAI and GitHub Copilot also support subscript
 | Tavily search | `TAVILY_API_KEY` |
 | Brave search | `BRAVE_API_KEY` |
 | Serper search | `SERPER_API_KEY` |
+| Keenable search | None (optional `KEENABLE_API_KEY`) |
 
-Anthropic and Google also support Vertex AI. For Google, use
-`gcloud auth application-default login` with `GOOGLE_CLOUD_PROJECT`.
+Anthropic and Google also support Vertex AI using Google Application Default
+Credentials (ADC). Cube auto-detects existing ADC and the default GCP project
+from `ANTHROPIC_VERTEX_PROJECT_ID`, `GOOGLE_CLOUD_PROJECT`, ADC JSON, or the
+active `gcloud` configuration (press `e` in `/models` to override). Region
+defaults to `global` (override with `GOOGLE_CLOUD_LOCATION` or
+`CLOUD_ML_REGION`).
 [Claude on Vertex AI](https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude) · [Google setup](https://cloud.google.com/vertex-ai/generative-ai/docs/start/quickstarts/quickstart-multimodal)
 
 ## Config files and layout
@@ -120,6 +125,10 @@ registration itself does not grant trust or restore historical authorizations.
   `~/.cube/providers.json` if no user default exists.
 - `Ctrl+G` sets the highlighted model as the user default, keeping project
   overrides unchanged. Project scope is the checkout, or the cwd outside Git.
+- The picker opens on the model in use. Each row shows the reasoning level that
+  model runs at; `←` / `→` step the highlighted model's level and save it per
+  model, the same preference `Ctrl+T` changes for the current model. `Tab`
+  switches to Providers.
 - Startup prefers the project model, then the user default. Connections and
   credentials remain user-wide.
 - Repository-supplied overrides require workspace trust; untracked personal
@@ -211,17 +220,11 @@ An unmeasured duration displays just `Thought`.
 An unset or unrecognized value resolves to `full`, so the preference is opt-in:
 nothing about an existing transcript changes until you ask for it. Set
 `collapsed` when a reasoning model's thinking buries the operations and the
-answer you actually wanted — that is the whole point of the setting, since
-committed scrollback is permanent and the noise cannot be cleaned up later.
+answer you actually wanted.
 
-Reasoning that is suppressed is never drawn in either surface: the value is read
-by both the live view and the scrollback flush, so there is no path that leaks
-the body.
-
-Because committed scrollback is immutable ([Native scrollback commit protocol](../concepts/native-scrollback-commit-protocol.md)),
-changing this takes effect from that point on: reasoning already on screen stays
-as it was drawn. There is no `ctrl+o`-style expansion of a collapsed block for
-the same reason.
+Reasoning that is suppressed is never drawn in the transcript: the active
+setting controls both live streaming turns and settled assistant messages, and
+toggling it in `/settings` re-renders existing transcript messages immediately.
 
 Set it from `/settings` → Appearance → THINKING, or directly in
 `~/.cube/settings.json`.
@@ -229,7 +232,7 @@ Set it from `/settings` → Appearance → THINKING, or directly in
 ## UI Interactions
 
 - **`/tools`**: shows which tools are disabled via `disabledTools`. Some
-  tools ship disabled — `Cron` and `ReviewSkill`, for example; the full set is
+  tools ship disabled — `Cron` and `AgentStop`, for example; the full set is
   `defaultDisabledTools` in `internal/setting/loader.go`. An explicit
   `"Cron": false` entry — what the panel writes when you enable it —
   overrides the factory default.

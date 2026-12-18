@@ -193,6 +193,7 @@ type Config struct {
 	OutboxBuf               int           // outbox channel buffer size, default 64; -1 = no outbox (subagent path)
 	// OnEvent observes lifecycle events synchronously, even when OutboxBuf is -1.
 	OnEvent func(Event)
+	OnStep  func(context.Context)
 }
 
 // Deliberately small: ride out a brief blip — overload, a rate limit, a
@@ -261,6 +262,7 @@ func NewAgent(cfg Config) Agent {
 		wake:         make(chan struct{}, 1),
 		outbox:       outbox,
 		onEvent:      cfg.OnEvent,
+		onStep:       cfg.OnStep,
 	}
 
 	// The SDK agent needs a client and San has none yet: which one answers a
@@ -274,7 +276,7 @@ func NewAgent(cfg Config) Agent {
 		// knows how to replay; WithContinuation asks a model cut off by the
 		// output cap to carry on, in San's own words.
 		sdkagent.WithRetry(cfg.MaxTurnRetries, backoffBase),
-		sdkagent.WithContinuation(cfg.MaxContinuations, TruncatedResumePrompt),
+		sdkagent.WithContinuation(cfg.MaxContinuations, OutputLimitResumePrompt),
 		sdkagent.WithStreamTimeout(cfg.StreamFirstChunkTimeout, cfg.StreamIdleTimeout),
 		// Every message in the conversation gets a name, which is what the
 		// session's append-only writer dedupes by.

@@ -1,83 +1,32 @@
 package chat
 
 import (
+	"maps"
 	"strings"
 	"time"
 
+	xansi "github.com/charmbracelet/x/ansi"
 	"github.com/genai-io/san/internal/core"
+	"github.com/genai-io/san/internal/core/system"
+	"github.com/genai-io/san/internal/tool"
+	"github.com/genai-io/sdk-go/pkg/ai"
+	"github.com/genai-io/tui-go"
+	"github.com/genai-io/tui-go/ansi"
+	"github.com/genai-io/tui-go/theme"
+	"github.com/genai-io/tui-go/widget"
 )
 
-// --- Tool state ---
+// ToolStatus represents the lifecycle state of a ToolCall component.
+type ToolStatus uint8
 
-type ToolExecState struct {
-	PendingCalls []core.ToolCall
-	CurrentIdx   int
-	completed    map[string]bool
-	// StartedAt stamps when each call began executing (its PreToolEvent),
-	// keyed by tool-call ID. The view reads it to show a live elapsed timer
-	// on a running row, so a long command no longer looks stuck. Only
-	// in-flight calls appear; it is cleared with every new batch.
-	StartedAt map[string]time.Time
-	// Progress holds the latest progress of a running command, keyed by
-	// tool-call ID: the companion to the elapsed timer and the row's preview.
-	// Cleared with StartedAt.
-	Progress map[string]ToolProgress
-	// AwaitingApprovalID is the tool call parked on the permission modal. Its
-	// PreToolEvent already stamped it as started, so without this the row would
-	// spin and tick as if the call had been allowed to run. Empty while no
-	// permission request is open.
-	AwaitingApprovalID string
-}
+const (
+	ToolRunning ToolStatus = iota
+	ToolAwaitingApproval
+	ToolDone
+	ToolError
+)
 
-func (t *ToolExecState) Reset() {
-	t.ClearPending()
-	t.StartedAt = nil
-	t.Progress = nil
-	t.AwaitingApprovalID = ""
-}
-
-func (t *ToolExecState) Track(calls []core.ToolCall) {
-	t.Reset()
-	t.PendingCalls = append([]core.ToolCall(nil), calls...)
-}
-
-func (t *ToolExecState) MarkCurrent(toolCallID string) {
-	for i, tc := range t.PendingCalls {
-		if tc.ID == toolCallID {
-			t.CurrentIdx = i
-			return
-		}
-	}
-}
-
-// MarkStarted stamps the moment a tool call began executing, so the view can
-// show how long it has been running. Called when its run begins, and on a
-// subagent's approved prompt for the parent call, whose earlier stamp would
-// otherwise count the user's deliberation.
-func (t *ToolExecState) MarkStarted(toolCallID string) {
-	if toolCallID == "" {
-		return
-	}
-	if t.StartedAt == nil {
-		t.StartedAt = make(map[string]time.Time)
-	}
-	t.StartedAt[toolCallID] = time.Now()
-}
-
-// MarkAwaitingApproval records the call whose permission request is open, so
-// its row reports waiting rather than running. Only one request is on screen
-// at a time; a later one replaces it.
-func (t *ToolExecState) MarkAwaitingApproval(toolCallID string) {
-	t.AwaitingApprovalID = toolCallID
-}
-
-// ClearAwaitingApproval drops the waiting state once the request is answered.
-func (t *ToolExecState) ClearAwaitingApproval() {
-	t.AwaitingApprovalID = ""
-}
-
-// ToolProgress is a running command's latest progress: its output counter
-// ("1.2k lines"), shown beside the timer, and its output's tail, shown below.
+// ToolProgress carries live output counters and tail lines for an executing tool.
 type ToolProgress struct {
 	ShellLabel    string
 	Counter       string
@@ -86,71 +35,330 @@ type ToolProgress struct {
 	TailTruncated bool
 }
 
-// SetProgress records a running tool call's progress from its activity
-// message: the counter, then on later lines the output's tail. A blank
-// message clears it (nothing to show yet).
-func (t *ToolExecState) SetProgress(toolCallID, message string) {
-	if message == "" {
-		delete(t.Progress, toolCallID)
+// ToolResultData stores the settled result of a tool call for inline rendering.
+type ToolResultData struct {
+	ToolName          string
+	Content           string
+	IsError           bool
+	Expanded          bool
+	ToolInput         string
+	AgentPreviewLines int
+	Details           any
+	CollapseDiff      bool
+	Decision          *core.JudgeDecision
+	statusInHeading   bool
+}
+
+// ToolCall renders a single tool invocation as a persistent, width-and-theme
+// cached tui.Node component, delegating to domain renderers for Shell, Diff,
+// Memory, Agent/SendMessage/AskUserQuestion, and generic tools.
+type ToolCall struct {
+	tui.Node
+	call              core.ToolCall
+	status            ToolStatus
+	startedAt         time.Time
+	elapsed           time.Duration
+	now               func() time.Time
+	frame             int
+	bashPreviewLines  int
+	agentPreviewLines int
+
+	progress        *ToolProgress
+	activity        []string
+	agentIdentities map[string]AgentDisplay
+	agentColors     map[string]string
+	memberColors    map[string]int
+	autoMemoryStore system.MemoryStore
+	decision        *core.JudgeDecision
+	dockedModal     bool
+	resultData      *ToolResultData
+	images          []*widget.Image
+	lastProto       ansi.ImageProtocol
+	expanded        bool
+}
+
+func (t *ToolCall) currentTime() time.Time {
+	if t.now != nil {
+		return t.now()
+	}
+	return time.Now()
+}
+
+func NewToolCall(id, name, rawInput string, bashPreviewLines, agentPreviewLines int) *ToolCall {
+	if bashPreviewLines < 0 {
+		bashPreviewLines = 4
+	}
+	if agentPreviewLines < 0 {
+		agentPreviewLines = 4
+	}
+	return &ToolCall{
+		call: core.ToolCall{
+			ID:    id,
+			Name:  name,
+			Input: rawInput,
+		},
+		status:            ToolRunning,
+		startedAt:         time.Now(),
+		bashPreviewLines:  bashPreviewLines,
+		agentPreviewLines: agentPreviewLines,
+	}
+}
+
+func (t *ToolCall) SetPreviewLines(bashLines, agentLines int) {
+	if bashLines < 0 {
+		bashLines = 0
+	}
+	if agentLines < 0 {
+		agentLines = 0
+	}
+	if t.bashPreviewLines == bashLines && t.agentPreviewLines == agentLines {
 		return
 	}
-	if t.Progress == nil {
-		t.Progress = make(map[string]ToolProgress)
-	}
-	counter, tail, _ := strings.Cut(message, "\n")
-	t.Progress[toolCallID] = ToolProgress{Counter: counter, Tail: tail}
+	t.bashPreviewLines = bashLines
+	t.agentPreviewLines = agentLines
+	t.Changed()
 }
 
-func (t *ToolExecState) IndexOf(toolCallID string) int {
-	for i, tc := range t.PendingCalls {
-		if tc.ID == toolCallID {
-			return i
-		}
+func (t *ToolCall) SetDecision(d *core.JudgeDecision) {
+	t.decision = d
+	if t.resultData != nil {
+		t.resultData.Decision = d
 	}
-	return -1
+	t.Changed()
 }
 
-func (t *ToolExecState) hasPending(calls []core.ToolCall) bool {
-	for _, call := range calls {
-		if !t.completed[call.ID] && t.IndexOf(call.ID) >= 0 {
-			return true
-		}
+func (t *ToolCall) SetDockedModalActive(active bool) {
+	if t.dockedModal == active {
+		return
 	}
-	return false
+	t.dockedModal = active
+	t.Changed()
 }
 
-func (t *ToolExecState) MarkComplete(toolCallID string) bool {
-	if t.IndexOf(toolCallID) < 0 || t.completed[toolCallID] {
+func (t *ToolCall) SetAutoMemoryStore(store system.MemoryStore) {
+	t.autoMemoryStore = store
+	t.Changed()
+}
+
+func (t *ToolCall) SetMemberColors(colors map[string]int) {
+	t.memberColors = maps.Clone(colors)
+	t.Changed()
+}
+
+func (t *ToolCall) ID() string { return t.call.ID }
+
+func (t *ToolCall) SetInput(raw string) {
+	if strings.TrimSpace(t.call.Input) != "" || strings.TrimSpace(raw) == "" {
+		return
+	}
+	t.call.Input = raw
+	t.Changed()
+}
+
+func (t *ToolCall) SetAwaitingApproval(waiting bool) {
+	if t.status == ToolDone || t.status == ToolError {
+		return
+	}
+	next := ToolRunning
+	if waiting {
+		next = ToolAwaitingApproval
+	}
+	if t.status == next {
+		return
+	}
+	t.status = next
+	t.Changed()
+}
+
+func (t *ToolCall) SetProgress(prog ToolProgress) {
+	p := prog
+	t.progress = &p
+	t.Changed()
+}
+
+func (t *ToolCall) AppendActivity(msg string) {
+	msg = strings.TrimSpace(msg)
+	if msg == "" {
+		return
+	}
+	const maxRetainedActivity = 64
+	t.activity = append(t.activity, msg)
+	if len(t.activity) > maxRetainedActivity {
+		t.activity = t.activity[len(t.activity)-maxRetainedActivity:]
+	}
+	t.Changed()
+}
+
+func (t *ToolCall) SetAgentContext(identities map[string]AgentDisplay, colors map[string]string) {
+	t.agentIdentities = maps.Clone(identities)
+	t.agentColors = maps.Clone(colors)
+	t.Changed()
+}
+
+func (t *ToolCall) Tick() {
+	if t.status != ToolRunning {
+		return
+	}
+	t.frame++
+	t.Changed()
+}
+
+func (t *ToolCall) TickClock() bool {
+	if t.status != ToolRunning || (!tool.IsShellTool(t.call.Name) && !tool.IsAgentToolName(t.call.Name)) {
 		return false
 	}
-	if t.completed == nil {
-		t.completed = make(map[string]bool)
-	}
-	t.completed[toolCallID] = true
-	for i, tc := range t.PendingCalls {
-		if !t.completed[tc.ID] {
-			t.CurrentIdx = i
-			return false
-		}
-	}
-	t.ClearPending()
+	t.Changed()
 	return true
 }
 
-func (t *ToolExecState) ClearPending() {
-	t.PendingCalls = nil
-	t.CurrentIdx = 0
-	t.completed = nil
+func (t *ToolCall) SetReplayed() {
+	t.startedAt = time.Time{}
+	t.elapsed = 0
+	if t.status == ToolRunning {
+		t.status = ToolDone
+	}
+	t.Changed()
 }
 
-// DrainPendingCalls returns unfinished calls regardless of completion order.
-func (t *ToolExecState) DrainPendingCalls() []core.ToolCall {
-	var calls []core.ToolCall
-	for _, tc := range t.PendingCalls {
-		if !t.completed[tc.ID] {
-			calls = append(calls, tc)
+func (t *ToolCall) SetResult(content string, isError bool, details any) {
+	t.progress = nil
+	if !t.startedAt.IsZero() && t.elapsed == 0 {
+		t.elapsed = t.currentTime().Sub(t.startedAt)
+	}
+	if isError {
+		t.status = ToolError
+	} else {
+		t.status = ToolDone
+	}
+	t.resultData = &ToolResultData{
+		ToolName: t.call.Name,
+		Content:  content,
+		IsError:  isError,
+		Expanded: t.expanded,
+		Details:  details,
+		Decision: t.decision,
+	}
+	t.Changed()
+}
+
+func (t *ToolCall) SetImages(imgs []ai.Image) {
+	t.images = t.images[:0]
+	for _, im := range imgs {
+		if w := NewInlineImage(im, "  "); w != nil {
+			t.images = append(t.images, w)
 		}
 	}
-	t.Reset()
-	return calls
+	t.Changed()
+}
+
+func (t *ToolCall) Invalidate() {
+	for _, im := range t.images {
+		im.Invalidate()
+	}
+	t.Node.Invalidate()
+}
+
+func (t *ToolCall) SetExpanded(expanded bool) {
+	if t.expanded == expanded {
+		return
+	}
+	t.expanded = expanded
+	if t.resultData != nil {
+		t.resultData.Expanded = expanded
+	}
+	t.Changed()
+}
+
+func (t *ToolCall) callIcon(th *theme.Theme) string {
+	if t.status != ToolRunning || t.resultData != nil || t.dockedModal {
+		return "●"
+	}
+	return LiveDot(th, t.frame)
+}
+
+func (t *ToolCall) runningDetail(th *theme.Theme) string {
+	if t.resultData != nil {
+		return ""
+	}
+	if t.status == ToolAwaitingApproval {
+		return th.Fg(th.Dim, " · waiting for approval")
+	}
+	if t.status != ToolRunning || t.dockedModal || t.startedAt.IsZero() {
+		return ""
+	}
+	elapsed := formatElapsedTime(t.startedAt)
+	if elapsed == "" {
+		return ""
+	}
+	detail := " · " + elapsed
+	if t.progress != nil && t.progress.Counter != "" {
+		detail += " · " + t.progress.Counter
+	}
+	return th.Fg(th.Dim, detail)
+}
+
+func (t *ToolCall) Render(ctx tui.RenderContext, width int) []string {
+	if ctx.ImageProtocol != t.lastProto {
+		t.lastProto = ctx.ImageProtocol
+		t.Invalidate()
+	}
+	return t.Cache(ctx, width, func(cols int) []string {
+		th := ctx.ThemeOrDefault()
+		if cols <= 0 {
+			cols = 80
+		}
+		effCols := max(1, cols-1)
+
+		var lines []string
+		if op, ok := parseMemoryOp(t.autoMemoryStore, t.call.Name, t.call.Input); ok && !t.expanded && (t.resultData == nil || !t.resultData.IsError) {
+			if op.verb == "Read" && !op.index {
+				done := t.resultData != nil || t.status == ToolDone || t.status == ToolError
+				animate := !done && !t.dockedModal && t.status == ToolRunning
+				lines = renderMemoryReadLines(th, op, done, animate, t.frame, effCols)
+			}
+		} else if tool.IsShellTool(t.call.Name) {
+			lines = t.renderShellCard(th, cols)
+		} else {
+			switch {
+			case t.call.Name == tool.ToolSendMessage:
+				if msg := parseSendMessage(t.call); msg.to != "" {
+					lines = t.renderSendMessageCall(th, msg, effCols)
+				} else {
+					lines = t.renderGenericCall(th, effCols)
+				}
+			case t.call.Name == tool.ToolAgent:
+				lines = t.renderAgentCall(ctx, th, effCols)
+			case t.call.Name == tool.ToolAskUserQuestion:
+				lines = t.renderAskUserCall(th, effCols)
+			default:
+				lines = t.renderGenericCall(th, effCols)
+			}
+		}
+		if len(lines) > 0 && effCols > 0 && !tool.IsShellTool(t.call.Name) {
+			wrapped := make([]string, 0, len(lines))
+			for _, line := range lines {
+				for part := range strings.SplitSeq(normalizeNewlines(line), "\n") {
+					if ansi.Width(part) > effCols {
+						wrapped = append(wrapped, strings.Split(xansi.Hardwrap(part, effCols, true), "\n")...)
+					} else {
+						wrapped = append(wrapped, part)
+					}
+				}
+			}
+			lines = wrapped
+		}
+
+		if ctx.ImageProtocol != ansi.ImageProtocolNone && len(t.images) > 0 {
+			for _, im := range t.images {
+				if imgLines := im.Render(ctx, cols); len(imgLines) > 0 {
+					lines = append(lines, imgLines...)
+				}
+			}
+		}
+		if len(lines) == 0 {
+			return []string{}
+		}
+		lines = append(lines, "")
+		return lines
+	})
 }

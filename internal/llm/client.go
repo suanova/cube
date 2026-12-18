@@ -153,16 +153,30 @@ func (l *Client) ThinkingEffort() string {
 	return l.thinkingEffort
 }
 
-// Complete sends a one-shot completion, for utility calls like compaction.
-// tools is what the model is offered, nil for none; maxTokens 0 keeps the
-// client's own cap.
+// Complete sends a one-shot completion. maxTokens 0 keeps the client's cap.
 func (l *Client) Complete(ctx context.Context,
 	sysPrompt string, msgs []core.Message, tools []ToolSchema, maxTokens int, admission ...CompletionAdmission,
+) (CompletionResponse, error) {
+	return l.complete(ctx, sysPrompt, msgs, tools, maxTokens, "", admission...)
+}
+
+// CompleteUncached sends a one-shot completion with cache writes disabled.
+func (l *Client) CompleteUncached(ctx context.Context,
+	sysPrompt string, msgs []core.Message, tools []ToolSchema, maxTokens int, admission ...CompletionAdmission,
+) (CompletionResponse, error) {
+	return l.complete(ctx, sysPrompt, msgs, tools, maxTokens, ai.CacheNone, admission...)
+}
+
+func (l *Client) complete(ctx context.Context,
+	sysPrompt string, msgs []core.Message, tools []ToolSchema, maxTokens int, cacheRetention ai.CacheRetention, admission ...CompletionAdmission,
 ) (CompletionResponse, error) {
 	if len(admission) > 1 {
 		return CompletionResponse{}, errors.New("llm: at most one completion admission is allowed")
 	}
 	opts := l.completionOpts(msgs, tools, sysPrompt)
+	if cacheRetention != "" {
+		opts.CacheRetention = cacheRetention
+	}
 	if len(admission) == 1 {
 		opts.Admission = admission[0]
 	}
@@ -226,7 +240,7 @@ func storeIdentity(store *Store, p Provider) (ProviderID, AuthMethod) {
 	var provider ProviderID
 	var auth AuthMethod
 	if p != nil {
-		provider, auth = parseProviderKey(p.Name())
+		provider, auth = ParseProviderKey(p.Name())
 	}
 	if auth == "" {
 		auth = store.ConnectionAuthMethod(provider)
@@ -234,10 +248,22 @@ func storeIdentity(store *Store, p Provider) (ProviderID, AuthMethod) {
 	return provider, auth
 }
 
-// ContextBudget is how large the prompt may grow before auto-compaction: the
-// window less the reply this client asks room for. 0 means unknown.
+// ContextBudget is the largest prompt that leaves room for the requested reply.
 func (l *Client) ContextBudget() int {
 	return ContextBudget(l.ContextWindow(), l.effectiveMaxTokens())
+}
+
+// CompactionThresholdFunc resolves the current policy and model limits at each
+// preflight. Nil policy uses the default, including for unconfigured hosts.
+func (l *Client) CompactionThresholdFunc(policy func() core.CompactionPolicy) func() int {
+	return func() int {
+		var p core.CompactionPolicy
+		if policy != nil {
+			p = policy()
+		}
+		window := l.ContextWindow()
+		return p.Threshold(window, ContextBudget(window, l.effectiveMaxTokens()))
+	}
 }
 
 // effectiveMaxTokens is the max_tokens every request carries: the caller's cap,

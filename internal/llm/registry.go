@@ -47,11 +47,11 @@ func providerKey(provider ProviderID, authMethod AuthMethod) string {
 	return string(provider) + ":" + string(authMethod)
 }
 
-// parseProviderKey splits the identity back apart, for the one direction that
-// needs it: a Provider reports its own Name() in this form, while the store
-// keys connections by the bare slug. Converting the whole string to a
-// ProviderID instead misses every lookup silently.
-func parseProviderKey(name string) (ProviderID, AuthMethod) {
+// ParseProviderKey splits a composite provider identity ("vendor:auth_method")
+// into its bare ProviderID and AuthMethod. A Provider reports its own Name() in
+// this form, while the store keys connections by the bare slug; converting the
+// whole string to a ProviderID misses lookups silently.
+func ParseProviderKey(name string) (ProviderID, AuthMethod) {
 	provider, authMethod, _ := strings.Cut(name, ":")
 	return ProviderID(provider), AuthMethod(authMethod)
 }
@@ -106,15 +106,6 @@ func GetProvider(ctx context.Context, provider ProviderID, authMethod AuthMethod
 		return nil, fmt.Errorf("provider not registered: %s:%s", provider, authMethod)
 	}
 	return entry.factory(ctx)
-}
-
-// GetMeta returns the metadata registered for a provider auth method.
-func GetMeta(provider ProviderID, authMethod AuthMethod) (Meta, bool) {
-	globalRegistry.mu.RLock()
-	defer globalRegistry.mu.RUnlock()
-
-	entry, ok := globalRegistry.entries[providerKey(provider, authMethod)]
-	return entry.meta, ok
 }
 
 // IsProvider reports whether name is a registered provider vendor. It is the
@@ -214,6 +205,9 @@ func GetProvidersWithStatus(store *Store) map[ProviderID][]AuthMethodStatus {
 // IsReady reports whether an auth method's credentials are in place, so it can
 // be shown as available to connect.
 func IsReady(meta Meta) bool {
+	if meta.AuthMethod == AuthVertex {
+		return len(meta.EnvVars) > 0 && HasVertexADC() && ResolveVertexProject(meta.EnvVars[0]) != ""
+	}
 	// No env vars means the credential comes from an interactive sign-in (e.g.
 	// a ChatGPT subscription). Without stored credentials it is not ready —
 	// treat it as "not configured" rather than showing a misleading

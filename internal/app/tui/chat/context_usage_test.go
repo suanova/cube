@@ -4,181 +4,90 @@ import (
 	"strings"
 	"testing"
 
-	xansi "github.com/charmbracelet/x/ansi"
+	"github.com/genai-io/tui-go"
+	"github.com/genai-io/tui-go/ansi"
+	"github.com/genai-io/tui-go/theme"
 )
 
-// midSession is a representative snapshot: a measured total, every category
-// populated, and one category (memory) far too small to earn a bar cell.
-func midSession() ContextUsage {
-	return ContextUsage{
-		ModelName:     "claude-sonnet-5",
-		ContextWindow: 200000,
-		ContextTokens: 41200,
-		SystemPrompt:  5300,
-		Tools:         19700,
-		MCPTools:      3100,
-		Skills:        2200,
-		MemoryFiles:   263,
-		Messages:      13700,
-	}
-}
-
-func sumTokens(cats []contextCategory) int {
-	total := 0
-	for _, c := range cats {
-		total += c.tokens
-	}
-	return total
-}
-
-// scaled applies the provider fit and returns both groups, mirroring what
-// RenderContextUsage does.
-func scaled(u ContextUsage) (prompt, conversation []contextCategory) {
-	prompt, conversation = u.categories()
-	u.scaleToProvider(prompt, conversation)
-	return prompt, conversation
-}
-
-func TestScaleToProviderPartsSumToMeasured(t *testing.T) {
-	u := midSession()
-
-	prompt, conversation := scaled(u)
-	if total := sumTokens(prompt) + sumTokens(conversation); total != u.ContextTokens {
-		t.Errorf("scaled parts sum to %d, want the measured total %d", total, u.ContextTokens)
-	}
-}
-
-// The rounding remainder must land somewhere real, not on a category that
-// holds nothing — an empty category picking up stray tokens would render a
-// row for a thing the session does not have.
-func TestScaleToProviderKeepsEmptyCategoriesEmpty(t *testing.T) {
-	u := ContextUsage{ContextWindow: 200000, ContextTokens: 41201, SystemPrompt: 5300, Messages: 13700}
-	beforePrompt, beforeConversation := u.categories()
-
-	prompt, conversation := scaled(u)
-	for _, group := range []struct{ before, after []contextCategory }{
-		{beforePrompt, prompt}, {beforeConversation, conversation},
+func TestContextUsageViewRendersBarLegendAndFooter(t *testing.T) {
+	ctx := tui.RenderContext{Theme: DarkTheme()}
+	v := NewContextUsageView(ContextUsage{
+		ModelName:           "claude-sonnet",
+		ContextWindow:       200000,
+		ContextBudget:       184000,
+		CompactionThreshold: 150000,
+		ContextTokens:       50000,
+		SystemPrompt:        5000,
+		Tools:               10000,
+		Messages:            35000,
+	})
+	plain := ansi.Strip(strings.Join(v.Render(ctx, 100), "\n"))
+	for _, want := range []string{
+		"Context · claude-sonnet · 50.0k / 200.0k (25%)",
+		"auto-compacts at 150.0k · 16.0k kept for the reply",
+		"█", "░",
+		"System prompt", "Tools", "Messages", "Free space",
+		"total measured last turn · split estimated",
 	} {
-		for i, c := range group.after {
-			if group.before[i].tokens == 0 && c.tokens != 0 {
-				t.Errorf("%s was empty but scaled to %d", c.label, c.tokens)
+		if !strings.Contains(plain, want) {
+			t.Fatalf("missing %q in context usage view:\n%s", want, plain)
+		}
+	}
+	if strings.Contains(plain, "MCP tools") {
+		t.Fatalf("zero-token category should be omitted:\n%s", plain)
+	}
+}
+
+func TestContextUsageViewUnknownWindowOmitsBar(t *testing.T) {
+	ctx := tui.RenderContext{Theme: LightTheme()}
+	v := NewContextUsageView(ContextUsage{
+		ModelName:    "custom",
+		SystemPrompt: 1200,
+	})
+	plain := ansi.Strip(strings.Join(v.Render(ctx, 100), "\n"))
+	if !strings.Contains(plain, "1.2k / --") || !strings.Contains(plain, "window unknown") {
+		t.Fatalf("unexpected unknown-window view:\n%s", plain)
+	}
+	if strings.Contains(plain, "░") || strings.Contains(plain, "Free space") {
+		t.Fatalf("unknown window should omit bar and free space:\n%s", plain)
+	}
+}
+
+func TestContextUsageViewDistinctCategoryColorsAndWidthClamp(t *testing.T) {
+	u := ContextUsage{
+		ModelName:           "very-long-model-identifier-for-testing-wrapping",
+		ContextWindow:       200000,
+		ContextBudget:       184000,
+		CompactionThreshold: 150000,
+		Overridden:          true,
+		ContextTokens:       90000,
+		SystemPrompt:        10000,
+		Tools:               10000,
+		MCPTools:            10000,
+		Skills:              10000,
+		MemoryFiles:         10000,
+		Messages:            40000,
+	}
+	for _, th := range []*theme.Theme{DarkTheme(), LightTheme()} {
+		prompt, conv := u.categories(th)
+		seen := map[theme.Color]string{textDisabledColor(th): "Free space"}
+		for _, c := range append(prompt, conv...) {
+			if prev, dup := seen[c.color]; dup {
+				t.Fatalf("%s theme: category %q duplicates color of %q (%+v)", th.Name, c.label, prev, c.color)
+			}
+			seen[c.color] = c.label
+		}
+		v := NewContextUsageView(u)
+		for _, cols := range []int{30, 80} {
+			rows := v.Render(tui.RenderContext{Theme: th}, cols)
+			for i, row := range rows {
+				if strings.Contains(row, "\n") {
+					t.Fatalf("width %d row %d contains embedded newline: %q", cols, i, row)
+				}
+				if w := ansi.Width(row); w > cols {
+					t.Fatalf("width %d row %d overflowed (%d > %d): %q", cols, i, w, cols, ansi.Strip(row))
+				}
 			}
 		}
-	}
-}
-
-// There is one pool, and the parts must sum to
-// the measured total across both groups rather than each group being scaled to
-// the whole of it.
-func TestScaleToProviderWithoutPrefixSharesOnePool(t *testing.T) {
-	u := midSession()
-
-	prompt, conversation := scaled(u)
-	if total := sumTokens(prompt) + sumTokens(conversation); total != u.ContextTokens {
-		t.Errorf("parts sum to %d, want %d", total, u.ContextTokens)
-	}
-	if sumTokens(prompt) >= u.ContextTokens {
-		t.Errorf("prompt group took the whole measured total (%d)", sumTokens(prompt))
-	}
-}
-
-// The bar's fill has to agree with the percentage printed above it. Giving
-// every non-empty category a guaranteed cell is what breaks this: five tiny
-// categories would show five cells the window is not actually holding.
-func TestBarCellsFillMatchesHeaderPercent(t *testing.T) {
-	u := midSession()
-	prompt, conversation := u.categories()
-	cells := barCells(append(prompt, conversation...), u.ContextWindow, contextUsageBarWidth)
-
-	filled := 0
-	for _, n := range cells {
-		filled += n
-	}
-	want := percentOf(filled, contextUsageBarWidth)
-	got := percentOf(u.SystemPrompt+u.Tools+u.MCPTools+u.Skills+u.MemoryFiles+u.Messages, u.ContextWindow)
-	if diff := want - got; diff > 2 || diff < -2 {
-		t.Errorf("bar reads %d%% full but the categories fill %d%%", want, got)
-	}
-}
-
-func TestBarCellsNeverExceedWidth(t *testing.T) {
-	full := ContextUsage{ContextWindow: 100, ContextTokens: 100, SystemPrompt: 40, Tools: 40, Messages: 40}
-	prompt, conversation := full.categories()
-	cells := barCells(append(prompt, conversation...), full.ContextWindow, contextUsageBarWidth)
-
-	filled := 0
-	for _, n := range cells {
-		filled += n
-	}
-	if filled > contextUsageBarWidth {
-		t.Errorf("over-full context allocated %d cells, want at most %d", filled, contextUsageBarWidth)
-	}
-}
-
-func TestRenderContextUsageShowsPopulatedCategoriesOnly(t *testing.T) {
-	out := xansi.Strip(RenderContextUsage(midSession()))
-
-	for _, label := range []string{"System prompt", "Tools", "MCP tools", "Skills", "Memory files", "Messages", "Free space"} {
-		if !strings.Contains(out, label) {
-			t.Errorf("missing category %q in:\n%s", label, out)
-		}
-	}
-	if !strings.Contains(out, "41.2k") {
-		t.Errorf("header should carry the measured total, got:\n%s", out)
-	}
-	if !strings.Contains(out, "total measured last turn") {
-		t.Errorf("footer should name the measured total, got:\n%s", out)
-	}
-}
-
-// The footer is the only thing telling the reader how much of the panel is
-// measured, so it has to track which measurement actually landed.
-func TestRenderContextUsageFooterNamesWhatWasMeasured(t *testing.T) {
-	for name, tc := range map[string]struct {
-		usage ContextUsage
-		want  string
-	}{
-		"nothing measured": {ContextUsage{ContextWindow: 200000, SystemPrompt: 5300}, "no turn sent yet"},
-		"total measured":   {midSession(), "total measured last turn"},
-	} {
-		if out := xansi.Strip(RenderContextUsage(tc.usage)); !strings.Contains(out, tc.want) {
-			t.Errorf("%s: footer missing %q in:\n%s", name, tc.want, out)
-		}
-	}
-}
-
-func TestRenderContextUsageOmitsEmptyCategories(t *testing.T) {
-	out := xansi.Strip(RenderContextUsage(ContextUsage{
-		ModelName: "gpt-5.5", ContextWindow: 400000, SystemPrompt: 5300, Tools: 19700,
-	}))
-
-	if strings.Contains(out, "MCP tools") {
-		t.Errorf("a session with no MCP server should not list MCP tools:\n%s", out)
-	}
-	if !strings.Contains(out, "no turn sent yet") {
-		t.Errorf("an unmeasured session should say so, got:\n%s", out)
-	}
-}
-
-// An unknown window has nothing to take a percentage of, so the bar, the
-// percentage column, and free space all drop out rather than render against
-// a guessed denominator.
-func TestRenderContextUsageWithoutLimitDropsPercentages(t *testing.T) {
-	out := xansi.Strip(RenderContextUsage(ContextUsage{
-		ModelName: "some-local-model", ContextTokens: 41200, SystemPrompt: 5300, Messages: 13700,
-	}))
-
-	if strings.Contains(out, "%") {
-		t.Errorf("no window means no percentages, got:\n%s", out)
-	}
-	if strings.Contains(out, "Free space") {
-		t.Errorf("free space is unknowable without a window, got:\n%s", out)
-	}
-	// Legend rows keep their single-cell color chip; only the bar goes away.
-	if strings.Contains(out, "██") || strings.Contains(out, "░") {
-		t.Errorf("the bar needs a window to fill, got:\n%s", out)
-	}
-	if !strings.Contains(out, "41.2k / --") {
-		t.Errorf("unknown window should render as --, got:\n%s", out)
 	}
 }

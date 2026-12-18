@@ -9,24 +9,12 @@ import (
 // parentOnlyTools are tools that only the main conversation can use.
 // Subagents never get these regardless of their allow list. Agent is here
 // because the agent model is flat: only main spawns workers.
-//
-// The task tracker tools are parent-only for the same reason: the tracker is
-// the main conversation's plan, and every conversation shares the one
-// process-global todo store. A subagent calling TaskCreate/TaskUpdate would
-// leak its private planning into the main panel (showing up as extra rows next
-// to the worker item that already represents it), and TaskGet would hand it
-// back the main plan it has no business reading.
-// Cron is parent-only for the same reason again: scheduling creates state
-// that outlives the worker and belongs to the session owner. ReviewSkill
-// requests a review of the main conversation's completed turn.
+// Cron is parent-only because scheduling creates state that outlives the
+// worker and belongs to the session owner.
 var parentOnlyTools = map[string]bool{
-	ToolReviewSkill: true,
-	ToolAgent:       true,
-	ToolAgentStop:   true,
-	ToolTaskCreate:  true,
-	ToolTaskUpdate:  true,
-	ToolTaskGet:     true,
-	ToolCron:        true,
+	ToolAgent:     true,
+	ToolAgentStop: true,
+	ToolCron:      true,
 }
 
 // IsParentOnlyTool reports whether the tool is reserved for the main
@@ -48,7 +36,6 @@ type Set struct {
 	Allow        []string                 // agent allow list (nil = all tools, non-nil = only these)
 	Disallow     []string                 // agent deny list (excluded after allow filtering)
 	IsAgent      bool                     // true for subagent tool sets (excludes parent-only tools)
-	ExtraTools   []core.ToolSchema        // caller-built conditional tools (e.g. ReviewSkill; main agent only)
 	disallowSet  map[string]bool          // eagerly-initialized normalized lookup cache for Disallow
 }
 
@@ -79,7 +66,6 @@ func (s *Set) defaultTools() []core.ToolSchema {
 		MCPTools:     s.MCP,
 		AgentCatalog: s.AgentCatalog,
 		ShellDirHelp: s.ShellDirHelp,
-		ExtraTools:   s.ExtraTools,
 	})
 
 	filtered := make([]core.ToolSchema, 0, len(tools))

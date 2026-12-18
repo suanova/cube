@@ -11,22 +11,33 @@ import (
 	"github.com/genai-io/san/internal/session"
 	"github.com/genai-io/san/internal/skill"
 	"github.com/genai-io/san/internal/task"
-	"github.com/genai-io/san/internal/todo"
 )
 
-// runRecordedPrint owns persistence until the one-shot runtime, tasks and hooks
-// have drained. No model call or tool admission precedes the durable identity.
-func runRecordedPrint(ctx context.Context, params runtime.BuildParams, message core.Message, onText func(string)) (result *core.Result, err error) {
-	store, err := session.OpenStore(ctx, params.CWD)
-	if err != nil {
-		return nil, err
+func runRecordedPrint(ctx context.Context, params runtime.BuildParams, message core.Message, onText func(string)) (*core.Result, error) {
+	_, result, err := runPrint(ctx, params, message, false, onText)
+	return result, err
+}
+
+// runPrint owns persistence until the one-shot runtime, tasks and hooks have
+// drained, returning the created session ID and turn result. When noSession is
+// true, it uses an ephemeral in-memory store with zero disk writes.
+func runPrint(ctx context.Context, params runtime.BuildParams, message core.Message, noSession bool, onText func(string)) (sessionID string, result *core.Result, err error) {
+	var store *session.Store
+	if noSession {
+		store = session.OpenMemoryStore("memory", params.CWD, params.CWD)
+	} else {
+		store, err = session.OpenStore(ctx, params.CWD)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 	defer func() { err = errors.Join(err, store.Close()) }()
 	owner, err := store.Create(ctx, session.CreateOptions{InitialCWD: params.CWD, Config: &session.EventConfig{Provider: new(params.Provider.Name()), Model: new(params.ModelID), Mode: new("normal"), GenerationOptions: &session.GenerationOptions{Version: 1, MaxTokens: new(params.MaxTokens)}}})
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	params.SessionID, params.Recording = owner.ID(), owner
+	sessionID = owner.ID()
+	params.SessionID, params.Recording = sessionID, owner
 	if params.Skills == nil {
 		params.Skills = skill.DefaultIfInit()
 	}
@@ -34,12 +45,9 @@ func runRecordedPrint(ctx context.Context, params runtime.BuildParams, message c
 		params.Skills.SetStateChangeObserver(session.NewRecorder(owner, params.Provider.Name()).RecordSkillStateChange)
 		defer params.Skills.SetStateChangeObserver(nil)
 	}
-	params.ResultFilter = runtime.ResultLimiter{Store: store, SessionID: owner.ID()}.Filter
+	params.ResultFilter = runtime.ToolOutputPolicy{Store: store, SessionID: owner.ID()}.Filter
 	if params.Tasks == nil {
 		params.Tasks = task.Default()
-	}
-	if params.Tracker == nil {
-		params.Tracker = todo.NewStoreWithTasks(params.Tasks)
 	}
 	engine, _ := params.HookEngine.(*hook.Engine)
 	if engine != nil {
@@ -61,5 +69,6 @@ func runRecordedPrint(ctx context.Context, params runtime.BuildParams, message c
 		}
 		err = errors.Join(err, owner.Err(), owner.Close())
 	}()
-	return runtime.RunHeadless(ctx, params, message, onText)
+	result, err = runtime.RunHeadless(ctx, params, message, onText)
+	return sessionID, result, err
 }

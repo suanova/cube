@@ -1,7 +1,12 @@
 <div align="center">
-  <h1>&lt; CUBE ✦ /&gt;</h1>
+  <p>
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/logo-lockup-dark.svg">
+      <img src="assets/logo-lockup-light.svg" alt="Cube" width="192">
+    </picture>
+  </p>
   <p><strong>开销最小，Agent 最强。</strong></p>
-  <p>上下文精简，原生性能，从里到外都开放。</p>
+  <p>单个原生 Go 二进制里的开源终端 AI Coding Agent —— 不绑定模型，上下文精简，支持 MCP、Skills 与多 Agent 协作。</p>
   <p>
     <a href="https://github.com/suanova/cube/releases"><img src="https://img.shields.io/github/v/release/suanova/cube?style=flat-square" alt="Release"></a>
     <a href="docs/guides/getting-started.md"><img src="https://img.shields.io/badge/%E5%BF%AB%E9%80%9F%E5%BC%80%E5%A7%8B-0d9488?style=flat-square" alt="快速开始"></a>
@@ -110,10 +115,11 @@ Cube 使用 `~/.cube/` 和项目的 `.cube/`。`CUBE_*` 环境变量、`AGENTS.m
 
 <sub>*上下文开销 = 空回合下的 system prompt + 工具 schema，单独在 San v1.22.0 与 Claude Code v2.1.220 上测量，[方法见此](docs/operations/benchmark.md#7-context-overhead-first-turn)；其余各行来自 v1.13.2 / v2.1.112 那次测试。</sub>
 
-特性大体可比 —— 差距来自客户端开销，不是能力缺斤少两。[`docs/operations/benchmark.md`](docs/operations/benchmark.md)
+特性大体可比 —— 差距来自客户端开销，不是能力缺斤少两。详见 [Cube 对比 Claude Code](https://genai-io.github.io/san/vs-claude-code.zh.html) 与 [`docs/operations/benchmark.md`](docs/operations/benchmark.md)。
 
 ## 文档
 
+- [在线文档](https://genai-io.github.io/san/docs.zh.html) · [支持模型](https://genai-io.github.io/san/models.zh.html) · [Cube 对比 Claude Code](https://genai-io.github.io/san/vs-claude-code.zh.html) · [博客](https://genai-io.github.io/san/blog.zh.html) —— 在官网直接阅读指南、模型接入说明、博客与详细对比。
 - [开始使用](docs/guides/getting-started.md) —— 安装 Cube，运行第一个会话。
 - [功能清单](docs/features.zh.md) · [上游 San 功能博客](docs/blogs/index.md) —— 按功能浏览，或从实际场景入手。
 - [操作指南](docs/guides/index.md) —— 配置和扩展 Cube。

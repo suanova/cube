@@ -57,6 +57,7 @@ func (r *Registry) SetStateChangeObserver(cb StateChangeObserver) {
 
 // Store handles persistence of skill states to a skills.json file.
 type Store struct {
+	mu     sync.RWMutex
 	path   string
 	states map[string]SkillState
 }
@@ -127,14 +128,24 @@ func (s *Store) save() error {
 
 // State returns the persisted state for a skill.
 func (s *Store) State(name string) (SkillState, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	state, ok := s.states[name]
 	return state, ok
 }
 
 // SetState sets and persists the state for a skill.
 func (s *Store) SetState(name string, state SkillState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.states[name] = state
 	return s.save()
+}
+
+func (s *Store) cloneStates() map[string]SkillState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return maps.Clone(s.states)
 }
 
 // Initialize loads all skills and applies persisted states.
@@ -245,9 +256,13 @@ func (r *Registry) SetState(name string, state SkillState, scope setting.Scope) 
 	skill.State = state
 	observer := r.onStateChange
 	fullName := skill.FullName()
+	store := r.store(scope)
 	r.mu.Unlock()
 
-	err := r.store(scope).SetState(fullName, state)
+	var err error
+	if store != nil {
+		err = store.SetState(fullName, state)
+	}
 
 	// Fire observer after the write so the writer sees the durable state
 	// transition, not a no-op or rollback-on-error.
@@ -259,7 +274,13 @@ func (r *Registry) SetState(name string, state SkillState, scope setting.Scope) 
 
 // StatesAt returns a copy of the skill states saved in scope.
 func (r *Registry) StatesAt(scope setting.Scope) map[string]SkillState {
-	return maps.Clone(r.store(scope).states)
+	r.mu.RLock()
+	s := r.store(scope)
+	r.mu.RUnlock()
+	if s != nil {
+		return s.cloneStates()
+	}
+	return nil
 }
 
 // store is the skills.json store for scope.
@@ -314,28 +335,31 @@ func (r *Registry) SkillInvocationPrompt(name string) string {
 		return ""
 	}
 
-	instructions := skill.Instructions()
+	return skill.InvocationPrompt()
+}
+
+// InvocationPrompt renders the skill's instructions and resource paths without arguments.
+func (s *Skill) InvocationPrompt() string {
+	instructions := s.Instructions()
 	if instructions == "" {
 		return ""
 	}
 
 	var sb strings.Builder
-	// Use FullName in the XML tag
-	fmt.Fprintf(&sb, "<skill-invocation name=\"%s\">\n", skill.FullName())
+	fmt.Fprintf(&sb, "<skill-invocation name=\"%s\">\n", s.FullName())
 
-	// Include script and reference paths so LLM knows correct locations
-	if skill.SkillDir != "" {
-		if len(skill.Scripts) > 0 {
+	if s.SkillDir != "" {
+		if len(s.Scripts) > 0 {
 			sb.WriteString("Available scripts (use Bash to execute):\n")
-			for _, script := range skill.Scripts {
-				fmt.Fprintf(&sb, "  - %s/scripts/%s\n", skill.SkillDir, script)
+			for _, script := range s.Scripts {
+				fmt.Fprintf(&sb, "  - %s/scripts/%s\n", s.SkillDir, script)
 			}
 			sb.WriteString("\n")
 		}
-		if len(skill.References) > 0 {
+		if len(s.References) > 0 {
 			sb.WriteString("Reference files (use Read when needed):\n")
-			for _, ref := range skill.References {
-				fmt.Fprintf(&sb, "  - %s/references/%s\n", skill.SkillDir, ref)
+			for _, ref := range s.References {
+				fmt.Fprintf(&sb, "  - %s/references/%s\n", s.SkillDir, ref)
 			}
 			sb.WriteString("\n")
 		}

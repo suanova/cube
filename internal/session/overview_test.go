@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/genai-io/san/internal/core"
+	"github.com/genai-io/san/internal/runtime/reminder"
 	"github.com/genai-io/sdk-go/pkg/ai"
 )
 
@@ -135,5 +137,56 @@ func TestStampOf(t *testing.T) {
 	write("head\n" + big + "y\n")
 	if st().LastLine == c.LastLine {
 		t.Fatal("changed last line kept its digest")
+	}
+}
+
+func TestOverviewLastPromptIsWhatThePersonTyped(t *testing.T) {
+	store, s := overviewFixture(t)
+	commitTestEvents(t, s, "r", testEvent(3, "", MessageAppendPayload{Messages: []ai.Message{
+		eventText("u2", ai.RoleUser, "fix the\nlogin  bug\n\n"+reminder.Wrap("<task-notification task-id=\"x\"/>")),
+	}}))
+	got, err := store.overview(context.Background(), s.ID())
+	if err != nil || got.LastPrompt != "fix the login bug" {
+		t.Fatalf("last prompt = %q, %v", got.LastPrompt, err)
+	}
+}
+
+func TestOverviewSkipsEnvelopeOnlyMessages(t *testing.T) {
+	store, s := overviewFixture(t)
+	commitTestEvents(t, s, "n", testEvent(3, "", MessageAppendPayload{Messages: []ai.Message{
+		eventText("u2", ai.RoleUser, "<task-notification task-id=\"a\" status=\"completed\">\ndone\n</task-notification>"),
+	}}))
+	got, err := store.overview(context.Background(), s.ID())
+	if err != nil || got.LastPrompt != "first question" {
+		t.Fatalf("last prompt = %q, %v", got.LastPrompt, err)
+	}
+	if isEnvelope("<b>bold</b>") || isEnvelope("<task-notification>a</agent-message>") {
+		t.Fatal("only a matched, hyphenated envelope tag counts")
+	}
+}
+
+func TestOverviewAndTreeSkipOutputLimitResumePrompts(t *testing.T) {
+	store, s := overviewFixture(t)
+	commitTestEvents(t, s, "c1", testEvent(3, "", MessageAppendPayload{Messages: []ai.Message{
+		eventText("u2", ai.RoleUser, core.OutputLimitResumePrompt),
+	}}))
+	got, err := store.overview(context.Background(), s.ID())
+	if err != nil || got.LastPrompt != "first question" {
+		t.Fatalf("last prompt = %q, %v; want %q", got.LastPrompt, err, "first question")
+	}
+	proj, err := store.Read(context.Background(), s.ID())
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	tree := proj.Tree()
+	target, ok := tree.ResolveTarget(3)
+	if !ok {
+		t.Fatal("expected tree node 3 to exist")
+	}
+	if target.EditorText != "" {
+		t.Fatalf("ResolveTarget(auto-resume) EditorText = %q, want empty", target.EditorText)
+	}
+	if target.Head != 3 {
+		t.Fatalf("ResolveTarget(auto-resume) Head = %d, want 3", target.Head)
 	}
 }

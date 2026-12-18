@@ -155,7 +155,7 @@ func (h *acpHost) open(ctx context.Context, req protocol.NewSessionRequest, resu
 			err = errors.Join(err, opened.Close())
 			if resumeID == "" {
 				// Roll back only this unpublished new session, never a loaded one.
-				err = errors.Join(err, store.Delete(context.WithoutCancel(ctx), opened.ID()))
+				err = errors.Join(err, store.Delete(context.WithoutCancel(ctx), opened.ID(), session.DeleteOptions{}))
 			}
 		}
 		err = errors.Join(err, store.Close())
@@ -227,6 +227,9 @@ func (h *acpHost) open(ctx context.Context, req protocol.NewSessionRequest, resu
 			log.Logger().Warn("task tracker storage unavailable", zap.Error(err))
 		}
 	}
+	s.reminders.Register(reminder.ProviderEnvironment, func() string {
+		return reminder.FormatEnvironment(s.runtimeBuildParams.CWD, reminder.Today())
+	})
 	s.reminders.Register(reminder.ProviderSkillsDirectory, skills.PromptSection)
 	if err := s.nativeSession.Validate(); err != nil {
 		_ = servers.Close()
@@ -248,18 +251,19 @@ func (h *acpHost) open(ctx context.Context, req protocol.NewSessionRequest, resu
 		memory = setting.MemoryStoreFor(req.CWD)
 	}
 	policy := s.permissions.ForDirectory(req.CWD)
-	s.runtimeBuildParams = agentruntime.BuildParams{SessionID: opened.ID(), CWD: req.CWD, Provider: h.provider, ModelID: modelID,
+	s.runtimeBuildParams = agentruntime.BuildParams{SessionID: opened.ID(), CWD: req.CWD, DocsDir: agentruntime.EnsureDocsDir(), Provider: h.provider, ModelID: modelID,
 		MaxTokens: setting.DefaultMaxTokens, Skills: skills, Plugins: plugins, PluginRoot: s.runtime.PluginRoot,
 		MCPTools:  mcp.AsCoreTools(servers.ToolSchemas(), servers),
 		FileViews: fs.NewFileViews(), ShellDirHelp: acpShellDirHelp,
 		ToolResponse: func(callID string, response any) { s.toolResponses.Store(callID, response) },
-		Tasks:        tasks, NativeTools: tasks.Tools(), Tracker: s.tracker,
+		Tasks:        tasks, NativeTools: tasks.Tools(),
 		PermissionRules:  policy.Decide,
 		CanApproveByHook: policy.CanApproveByHook,
 		HookEngine:       s.hooks, Recording: opened,
-		ResultFilter: agentruntime.ResultLimiter{Store: store, SessionID: opened.ID()}.Filter,
-		AutoMemory:   agentruntime.AutoMemoryConfig{Store: memory, Recall: settings.MemoryRecall(), IndexLimits: settings.MemoryPreview()},
-		FileCache:    filecache.New(),
+		ResultFilter:     agentruntime.ToolOutputPolicy{Store: store, SessionID: opened.ID()}.Filter,
+		AutoMemory:       agentruntime.AutoMemoryConfig{Store: memory, Recall: settings.MemoryRecall(), IndexLimits: settings.MemoryPreview()},
+		CompactionPolicy: setting.New(settings).Compaction,
+		FileCache:        filecache.New(),
 	}
 	if history != nil {
 		if generation := history.Config().GenerationOptions; generation != nil {
@@ -277,7 +281,11 @@ func (h *acpHost) open(ctx context.Context, req protocol.NewSessionRequest, resu
 			if !h.forms {
 				s.runtimeBuildParams.DisabledTools[schema.Name] = true
 			}
-		case "Read", "Write", "Edit", "Bash", "PowerShell", "Glob", "Grep", "Skill", "Agent", "TaskCreate", "TaskGet", "TaskUpdate":
+		case "Skill":
+			if skills == nil || len(skills.ListEnabled()) == 0 {
+				s.runtimeBuildParams.DisabledTools[schema.Name] = true
+			}
+		case "Read", "Write", "Edit", "Bash", "PowerShell", "Glob", "Grep", "Agent":
 		default:
 			s.runtimeBuildParams.DisabledTools[schema.Name] = true
 		}
@@ -289,7 +297,7 @@ func (h *acpHost) open(ctx context.Context, req protocol.NewSessionRequest, resu
 	s.refreshMemory()
 	source := "startup"
 	if history != nil {
-		s.reminders.RestoreHistory(history.ActiveMessages())
+		s.reminders.RestoreHistory(history.Messages())
 		source = "resume"
 	}
 	outcome := s.hooks.Execute(ctx, hook.SessionStart, hook.HookInput{Source: source, Model: modelID})
@@ -340,7 +348,11 @@ func (h *acpHost) prompt(ctx context.Context, turn *acp.Turn, req protocol.Promp
 
 // close runs after the endpoint has joined all session callbacks.
 func (s *acpSession) close() error {
-	return errors.Join(s.closeRuntime(), s.nativeSession.Session.Close(), s.nativeSession.Store.Close())
+	runtimeErr := s.closeRuntime()
+	drainCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = s.nativeSession.Session.DiscardCompletions(drainCtx)
+	return errors.Join(runtimeErr, s.nativeSession.Session.Close(), s.nativeSession.Store.Close())
 }
 
 func (s *acpSession) closeRuntime() error {

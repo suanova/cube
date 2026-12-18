@@ -4,162 +4,108 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/genai-io/san/internal/core"
+	"github.com/genai-io/tui-go"
+	"github.com/genai-io/tui-go/ansi"
 )
 
-func TestAgentEnvelopeSummary(t *testing.T) {
-	tests := []struct {
-		name    string
-		content string
-		want    string
-		isEnv   bool
-	}{
-		{
-			"task notification uses description and status",
-			`<task-notification task-id="t1" status="completed" agent-id="a1" description="README复核: 交叉核查 README" output-file="/tmp/t1.log">` + "\n## report\n</task-notification>",
-			"README复核: 交叉核查 README completed",
-			true,
-		},
-		{
-			"relayed agent message uses sender",
-			"<agent-message from=\"Backend\">\nan interim note\n</agent-message>",
-			"Message from Backend",
-			true,
-		},
-		{
-			"relayed message preserves its escaped subject",
-			`<agent-message from="task-9" subject="From task 9: blocked &quot;test&quot; &amp; &lt;build&gt;">found a blocker</agent-message>`,
-			`From task 9: blocked "test" & <build>`,
-			true,
-		},
-		{
-			"merged batch gets a generic label",
-			"<agent-messages>\n<task-notification status=\"completed\"></task-notification>\n</agent-messages>",
-			"Messages from background agents",
-			true,
-		},
-		{
-			"task notification without attributes falls back",
-			"<task-notification>\nbody\n</task-notification>",
-			"Background agent message",
-			true,
-		},
-		{
-			"ordinary user text is not an envelope",
-			"please review the <task-notification> format in the docs",
-			"",
-			false,
-		},
+func TestAgentEnvelopeTaskNoticeAndExpansion(t *testing.T) {
+	raw := `<task-notification task-id="bg-123" status="completed" description="Run tests" output-file="/tmp/bg.log" result-truncated="true">All passed</task-notification>`
+	if !IsAgentEnvelope(raw) {
+		t.Fatal("expected IsAgentEnvelope true")
+	}
+	env := NewAgentEnvelope(raw, nil, nil)
+	ctx := tui.RenderContext{Theme: DarkTheme()}
+
+	collapsed := ansi.Strip(strings.Join(env.Render(ctx, 100), "\n"))
+	if !strings.Contains(collapsed, "Run tests") || !strings.Contains(collapsed, "Completed") || !strings.Contains(collapsed, "ctrl+o to expand") {
+		t.Fatalf("unexpected collapsed envelope:\n%s", collapsed)
+	}
+	if strings.Contains(collapsed, "All passed") {
+		t.Fatalf("collapsed envelope should hide body:\n%s", collapsed)
 	}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := IsAgentEnvelope(tt.content); got != tt.isEnv {
-				t.Fatalf("IsAgentEnvelope = %v, want %v", got, tt.isEnv)
-			}
-			if !tt.isEnv {
-				return
-			}
-			if got := agentEnvelopeSummary(tt.content, 80); got != tt.want {
-				t.Fatalf("agentEnvelopeSummary = %q, want %q", got, tt.want)
-			}
-		})
+	env.SetExpanded(true)
+	expanded := ansi.Strip(strings.Join(env.Render(ctx, 100), "\n"))
+	if !strings.Contains(expanded, "Task ID: bg-123") || !strings.Contains(expanded, "All passed") || !strings.Contains(expanded, "Output file:") {
+		t.Fatalf("unexpected expanded envelope:\n%s", expanded)
 	}
 }
 
-// A resumed session rebuilds the injected notification as a user turn; the
-// renderer must collapse it to the one-line notice, never dump the raw XML.
-func TestRenderMessageCollapsesResumedAgentEnvelope(t *testing.T) {
-	content := `<task-notification task-id="t1" status="completed" description="README review">` + "\n## full report body\n</task-notification>"
-	out := stripANSI(RenderMessageAt(RenderContext{
-		Width:    80,
-		Messages: []core.ChatMessage{{Role: core.ChatUser, Content: content}},
-	}, 0, false))
-
-	if strings.Contains(out, "<task-notification") || strings.Contains(out, "full report body") {
-		t.Fatalf("resumed envelope must not render raw XML, got %q", out)
+func TestAgentEnvelopeIdentityAndGroupAndFlow(t *testing.T) {
+	ctx := tui.RenderContext{Theme: LightTheme()}
+	identities := map[string]AgentDisplay{
+		"a1": {ID: "a1", Name: "reviewer", ColorKey: 0},
+		"a2": {ID: "a2", Name: "reviewer", ColorKey: 1},
 	}
-	if !strings.Contains(out, "README review · Completed") {
-		t.Fatalf("collapsed envelope should show description + status, got %q", out)
+
+	msgEnv := NewAgentEnvelope(`<agent-message from="a1" subject="From reviewer: Found a bug">details</agent-message>`, identities, nil)
+	got := ansi.Strip(strings.Join(msgEnv.Render(ctx, 100), "\n"))
+	if !strings.Contains(got, "From reviewer · a1: Found a bug") {
+		t.Fatalf("expected disambiguated agent sender, got:\n%s", got)
+	}
+
+	groupEnv := NewAgentEnvelope("<group-message count=\"2\">\nFrom: @api\nSubject: schema ready\nUnattended-Turns: 2\n\nbody</group-message>", nil, nil)
+	groupEnv.SetMemberColors(map[string]int{"api": 2})
+	gotGroup := ansi.Strip(strings.Join(groupEnv.Render(ctx, 100), "\n"))
+	if !strings.Contains(gotGroup, "From @api: schema ready") || !strings.Contains(gotGroup, "+1 more") {
+		t.Fatalf("unexpected group envelope:\n%s", gotGroup)
+	}
+
+	flowEnv := NewAgentEnvelope(`<task-notification task-id="f1" scheduler="true" status="completed" agent-name="release" duration-ms="4000">Shipped **v2**</task-notification>`, nil, nil)
+	gotFlow := ansi.Strip(strings.Join(flowEnv.Render(ctx, 100), "\n"))
+	if !strings.Contains(gotFlow, "Flow · release · Completed · 4s") || !strings.Contains(gotFlow, "Shipped") {
+		t.Fatalf("unexpected flow envelope:\n%s", gotFlow)
 	}
 }
 
-func TestTaskNoticeExpandedRetainsDetails(t *testing.T) {
-	content := `<task-notification task-id="66b72423" status="completed" description="Review selectors" output-file="/tmp/result.log">Full result</task-notification>`
-	ctx := RenderContext{Width: 80, Messages: []core.ChatMessage{{Role: core.ChatUser, Content: content}}}
-	compact := stripANSI(RenderMessageAt(ctx, 0, false))
-	if strings.Contains(compact, "66b72423") || strings.Contains(compact, "Full result") {
-		t.Fatalf("compact notification should omit routing details and body: %q", compact)
+func TestNewAgentNoticeAndAutopilotNotice(t *testing.T) {
+	ctx := tui.RenderContext{Theme: DarkTheme()}
+	n := NewAgentNotice("From @ops: deploy done · ok", map[string]int{"ops": 1})
+	got := ansi.Strip(strings.Join(n.Render(ctx, 100), "\n"))
+	if !strings.Contains(got, "From @ops: deploy done · ok") {
+		t.Fatalf("unexpected agent notice:\n%s", got)
 	}
-	ctx.Messages[0].Expanded = true
-	expanded := stripANSI(RenderMessageAt(ctx, 0, false))
-	for _, want := range []string{"Task ID: 66b72423", "Full result", "Output file: /tmp/result.log"} {
-		if !strings.Contains(expanded, want) {
-			t.Errorf("expanded notification lost %q: %q", want, expanded)
+
+	ap := NewAutopilotNotice("goal set: ship it", false)
+	gotAP := ansi.Strip(strings.Join(ap.Render(ctx, 100), "\n"))
+	if !strings.Contains(gotAP, "↳  autopilot · goal set: ship it") {
+		t.Fatalf("unexpected autopilot notice:\n%s", gotAP)
+	}
+
+	// Long/multiline autopilot notices must wrap cleanly without embedded newlines.
+	longAP := NewAutopilotNotice("goal set: line one\nline two with lots of extra detail to force wrapping", true)
+	apRows := longAP.Render(ctx, 40)
+	if len(apRows) < 3 {
+		t.Fatalf("expected wrapped multiline autopilot notice, got %#v", apRows)
+	}
+	for i, row := range apRows {
+		if strings.Contains(row, "\n") || ansi.Width(row) > 40 {
+			t.Fatalf("autopilot row %d invalid (w=%d): %q", i, ansi.Width(row), row)
 		}
 	}
-}
 
-func TestAGroupMessageSummarizesToItsSender(t *testing.T) {
-	msg := "<group-message>\nFrom: @api\nTo: @web\nSubject: coupon_code is live\nSent: 2026-09-29 10:15\nUnattended-Turns: 1\n\nOrders API now accepts coupon_code.\nMore detail.\n</group-message>"
-	if !IsAgentEnvelope(msg) {
-		t.Fatal("a group message is not recognised as an envelope")
+	// MemoryUpdateNotice must not duplicate "Memory · " and preserves 2-col hanging indent.
+	memUpd := NewMemoryUpdateNotice("Memory · saved demo.md and updated very long description to trigger wrapping")
+	memRows := memUpd.Render(ctx, 40)
+	plainMem := ansi.Strip(strings.Join(memRows, "\n"))
+	if strings.Contains(plainMem, "Memory · Memory ·") {
+		t.Fatalf("duplicate Memory · prefix:\n%s", plainMem)
 	}
-	if got := agentEnvelopeSummary(msg, 80); got != "From @api: coupon_code is live" {
-		t.Errorf("summary = %q", got)
+	if !strings.HasPrefix(ansi.Strip(memRows[0]), MemoryMark+" Memory · ") || !strings.HasPrefix(ansi.Strip(memRows[1]), "  ") {
+		t.Fatalf("unexpected memory update indentation: %#v", memRows)
 	}
-}
 
-func TestIncomingMessagesKeepSubjectSeparateFromBodyAndNotes(t *testing.T) {
-	for _, tc := range []struct{ name, content, heading string }{
-		{
-			"agent subject", `<agent-message from="worker-1" subject="From reviewer (task worker-1): API · schema">` + "Full findings\nMore details</agent-message>",
-			"● From reviewer: API · schema",
-		},
-		{
-			"agent without subject", `<agent-message from="worker-1" subject="Message from reviewer (task worker-1)">Full findings</agent-message>`,
-			"● From reviewer: Full findings",
-		},
-		{
-			"group with notes", "<group-message>\nFrom: @api\nSubject: API · schema\nUnattended-Turns: 2\n\nFull findings\nMore details\n</group-message>",
-			"● From @api: API · schema · unattended 2",
-		},
-		{
-			"group without subject", "<group-message>\nFrom: @api\n\nFull findings\n</group-message>",
-			"● From @api",
-		},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := RenderContext{
-				Width: 80, Messages: []core.ChatMessage{{Role: core.ChatUser, Content: tc.content}},
-				AgentIdentities: map[string]AgentDisplay{"worker-1": {ID: "worker-1", Name: "reviewer"}},
-			}
-			if got := strings.TrimSpace(stripANSI(RenderSingleMessage(ctx, 0))); got != tc.heading {
-				t.Fatalf("compact message = %q, want %q", got, tc.heading)
-			}
-			ctx.Messages[0].Expanded = true
-			if got := stripANSI(RenderSingleMessage(ctx, 0)); !strings.Contains(got, "┊ Full findings") {
-				t.Fatalf("expanded message lost the body: %q", got)
-			}
-		})
-	}
-}
-
-func TestGroupBatchSummaryKeepsMetadataForLongSubjects(t *testing.T) {
-	content := "<group-messages count=\"2\">\n<group-message>\nFrom: @api\nSubject: " + strings.Repeat("接口更新 ", 20) + "\nUnattended-Turns: 2\n\nfindings\n</group-message>\n</group-messages>"
-	for _, width := range []int{40, 80} {
-		view := stripANSI(RenderSingleMessage(RenderContext{Messages: []core.ChatMessage{{Role: core.ChatUser, Content: content}}, Width: width}, 0))
-		for _, want := range []string{"From @api", "(+1 more)", "unattended 2"} {
-			if !strings.Contains(view, want) {
-				t.Fatalf("width %d: long Group subject hid %q: %q", width, want, view)
-			}
+	// MemoryRecallNotice sanitizes newlines and AgentEnvelope normalizes ZWSP with "  ┊" rail.
+	recRows := NewMemoryRecallNotice([]string{"note\ninjected"}, false).Render(ctx, 80)
+	for i, row := range recRows {
+		if strings.Contains(row, "\n") {
+			t.Fatalf("memory recall row %d has embedded newline: %q", i, row)
 		}
 	}
-}
-
-// agentEnvelopeSummary reduces an envelope to its one-line notice: the task's
-// "<description> <status>", "Message from <sender>" for a relayed note, or a
-// generic label when the identifying attributes are absent.
-func agentEnvelopeSummary(content string, width int) string {
-	return parseAgentEnvelope(content).summary(width)
+	zwEnv := NewAgentEnvelope(`<task-notification task-id="t2" status="completed" description="Check">Line 1`+"\n\n\u200b\n\ufeff\nLine 2\n</task-notification>", nil, nil)
+	zwEnv.SetExpanded(true)
+	gotZW := ansi.Strip(strings.Join(zwEnv.Render(ctx, 80), "\n"))
+	if !strings.Contains(gotZW, "  ┊ Line 1\n  ┊\n  ┊ Line 2\n") {
+		t.Fatalf("AgentEnvelope failed ZWSP/rail normalization:\n%q", gotZW)
+	}
 }

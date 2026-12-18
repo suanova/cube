@@ -7,8 +7,6 @@ import (
 	_ "github.com/genai-io/san/internal/tool/ask"
 	_ "github.com/genai-io/san/internal/tool/cron"
 	_ "github.com/genai-io/san/internal/tool/fs"
-	_ "github.com/genai-io/san/internal/tool/reviewskill"
 	_ "github.com/genai-io/san/internal/tool/skill"
-	_ "github.com/genai-io/san/internal/tool/todo"
 	_ "github.com/genai-io/san/internal/tool/web"
 )

@@ -3,25 +3,68 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>文档 — Cube</title>
-<meta name="description" content="Cube 文档：快速开始、指南、概念、参考和架构。">
-<meta property="og:title" content="文档 — Cube">
+<meta name="theme-color" content="#f6f5f1">
+<title>文档 — Cube 开源终端 AI Coding Agent</title>
+<meta name="description" content="Cube 文档中心：快速开始、技能与插件编写指南、核心概念、斜杠命令、配置项、架构设计与基准测试。">
+<link rel="canonical" href="https://genai-io.github.io/san/docs.zh.html">
+<link rel="alternate" hreflang="en" href="https://genai-io.github.io/san/docs.html">
+<link rel="alternate" hreflang="zh-Hans" href="https://genai-io.github.io/san/docs.zh.html">
+<link rel="alternate" hreflang="x-default" href="https://genai-io.github.io/san/docs.html">
+<link rel="alternate" type="application/rss+xml" title="Cube 功能博客（中文）" href="https://genai-io.github.io/san/feed.zh.xml">
+<meta property="og:site_name" content="Cube">
+<meta property="og:locale" content="zh_CN">
+<meta property="og:locale:alternate" content="en_US">
+<meta property="og:title" content="文档 — Cube 开源终端 AI Coding Agent">
 <meta property="og:description" content="Cube 的快速开始、指南、概念、参考和架构文档。">
 <meta property="og:type" content="website">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90' font-family='monospace'>%E2%9C%A6</text></svg>">
 <link rel="stylesheet" href="style.css">
+<script src="site.js" defer></script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "CollectionPage",
+  "name": "Cube 文档",
+  "description": "Cube 的快速开始、编写指南、核心概念、命令与配置、架构设计与运维文档。",
+  "url": "https://genai-io.github.io/san/docs.zh.html",
+  "inLanguage": "zh-Hans",
+  "isPartOf": {
+    "@type": "WebSite",
+    "name": "Cube",
+    "url": "https://genai-io.github.io/san/index.zh.html"
+  },
+  "breadcrumb": {
+    "@type": "BreadcrumbList",
+    "itemListElement": [
+      {
+        "@type": "ListItem",
+        "position": 1,
+        "name": "Cube",
+        "item": "https://genai-io.github.io/san/index.zh.html"
+      },
+      {
+        "@type": "ListItem",
+        "position": 2,
+        "name": "文档",
+        "item": "https://genai-io.github.io/san/docs.zh.html"
+      }
+    ]
+  }
+}
+</script>
 </head>
 <body>
 <a class="skip-link" href="#top">跳到正文</a>
 
 <nav id="nav" aria-label="主导航">
   <div class="wrap">
-    <span class="logo"><a href="index.zh.html">Cube<span class="spark">✦</span></a></span>
+    <span class="logo"><a href="index.zh.html"><img class="logo-mark" src="logo.svg" alt="" width="28" height="25"><span class="wordmark">Cube<span class="spark">✦</span></span></a></span>
     <button class="nav-toggle" aria-label="切换菜单" aria-controls="nav-links" aria-expanded="false">菜单</button>
     <div class="nav-links" id="nav-links">
       <a href="index.zh.html#why">为什么选 Cube</a>
-      <a href="index.zh.html#benchmark">基准测试</a>
-      <a href="index.zh.html#community">社区</a>
+      <a href="models.zh.html">支持模型</a>
+      <a href="vs-claude-code.zh.html">对比 Claude Code</a>
+      <a href="blog.zh.html">博客</a>
       <span class="nav-sep" aria-hidden="true"></span>
       <a href="getting-started.zh.html">快速开始</a>
       <a href="docs.zh.html" aria-current="page">文档</a>
@@ -51,6 +94,8 @@
         <h2>从这里开始</h2>
         <ul>
           <li><a href="getting-started.zh.html">开始</a></li>
+          <li><a href="models.zh.html">支持的模型与提供商</a></li>
+          <li><a href="vs-claude-code.zh.html">Cube 对比 Claude Code</a></li>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/features.zh.md">按功能浏览</a></li>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/blogs/index.md">上游 San 功能博客</a></li>
           <li><a href="https://github.com/suanova/cube/blob/main/docs/concepts/architecture.md">架构概览</a></li>
@@ -129,11 +174,13 @@
     <span>
       <a href="https://github.com/suanova/cube">GitHub</a> ·
       <a href="docs.zh.html">文档</a> ·
+      <a href="blog.zh.html">博客</a> ·
+      <a href="models.zh.html">支持模型</a> ·
+      <a href="vs-claude-code.zh.html">对比 Claude Code</a> ·
+      <a href="feed.zh.xml">RSS</a> ·
       <a href="https://github.com/suanova/cube/blob/main/CONTRIBUTING.md">贡献指南</a>
     </span>
   </div>
 </footer>
-
-<script src="site.js"></script>
 </body>
 </html>

@@ -199,7 +199,7 @@ func (s *Store) persistItem(item *Item) {
 		return
 	}
 	path := filepath.Join(s.storageDir, item.ID+".json")
-	// Report through the logger, not os.Stderr: bubbletea owns the terminal
+	// Report through the logger, not os.Stderr: the TUI owns the terminal
 	// while this runs, and a stray write corrupts the rendered frame.
 	if err := atomicfile.WriteJSON(path, item, 0o644); err != nil {
 		log.Logger().Error("tracker: persist item",
@@ -512,13 +512,6 @@ func WithDescription(description string) UpdateOption {
 	}
 }
 
-// WithActiveForm sets the item activeForm
-func WithActiveForm(activeForm string) UpdateOption {
-	return func(t *Item) {
-		t.ActiveForm = activeForm
-	}
-}
-
 // WithOwner sets the item owner
 func WithOwner(owner string) UpdateOption {
 	return func(t *Item) {
@@ -539,20 +532,6 @@ func WithMetadata(metadata map[string]any) UpdateOption {
 				t.Metadata[k] = v
 			}
 		}
-	}
-}
-
-// WithAddBlocks adds item IDs that this item blocks
-func WithAddBlocks(ids []string) UpdateOption {
-	return func(t *Item) {
-		t.Blocks = appendUnique(t.Blocks, ids)
-	}
-}
-
-// WithAddBlockedBy adds item IDs that block this item
-func WithAddBlockedBy(ids []string) UpdateOption {
-	return func(t *Item) {
-		t.BlockedBy = appendUnique(t.BlockedBy, ids)
 	}
 }
 
@@ -593,19 +572,4 @@ func compareNumericIDs(a, b string) bool {
 		return na < nb
 	}
 	return a < b
-}
-
-// appendUnique appends ids to slice, skipping duplicates
-func appendUnique(slice, ids []string) []string {
-	existing := make(map[string]bool, len(slice))
-	for _, id := range slice {
-		existing[id] = true
-	}
-	for _, id := range ids {
-		if !existing[id] {
-			slice = append(slice, id)
-			existing[id] = true
-		}
-	}
-	return slice
 }

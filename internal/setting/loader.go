@@ -15,7 +15,7 @@ import (
 	"github.com/genai-io/san/internal/infra/atomicfile"
 	"github.com/genai-io/san/internal/infra/confdir"
 	"github.com/genai-io/san/internal/infra/log"
-	"github.com/genai-io/san/internal/infra/proc"
+	"github.com/genai-io/san/internal/infra/shell"
 )
 
 // Loader handles loading and merging settings from multiple sources.
@@ -289,19 +289,16 @@ func mutateSettingsPath(path string, mutate func(*Data)) error {
 }
 
 // UpdateAutoSkillAt persists the Auto Skill config at the requested
-// settings level, syncing the ReviewSkill tool toggle with the enabled actions.
-// Returns Validate's error verbatim if the new config is illegal (§3.1) so the
-// caller can surface it inline before touching disk.
+// settings level. Returns Validate's error verbatim if the new config is
+// illegal so the caller can surface it inline before touching disk.
 func UpdateAutoSkillAt(cfg AutoSkillSettings, scope Scope) error {
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
 	return updateSettingsFile(scope, func(d *Data) {
 		d.AutoSkill = cfg
-		if d.DisabledTools == nil {
-			d.DisabledTools = make(map[string]bool)
-		}
-		d.DisabledTools[reviewSkillTool] = !cfg.Skills.Active()
+		enabled := cfg.Skills.Active()
+		d.SkillUpdate = &enabled
 	})
 }
 
@@ -400,17 +397,9 @@ func sanitizePresetName(name string) string {
 // default here.
 var defaultDisabledTools = map[string]bool{
 	"Cron": true,
-	// Task tracker: the plan panel and its tools ship off by default. The
-	// workflow guidance lives in the tools' own schemas, so re-enabling them
-	// from the /tool panel brings the guidance back with them.
-	"TaskCreate": true,
-	"TaskGet":    true,
-	"TaskUpdate": true,
 	// Stopping a background agent is uncommon and destructive. It remains
 	// available through /tool when a user wants the model to manage workers.
 	"AgentStop": true,
-	// Auto Skill is opt-in; saving its permissions enables the review trigger.
-	reviewSkillTool: true,
 }
 
 // IsDefaultDisabledTool reports whether the tool ships disabled. The /tool
@@ -424,7 +413,7 @@ func IsDefaultDisabledTool(name string) bool {
 // on a Windows that has Git Bash — which ships disabled. Empty when there is
 // none.
 func secondShellTool() string {
-	if second, ok := proc.SecondShell(); ok {
+	if second, ok := shell.SecondShell(); ok {
 		return second.Kind.ToolName()
 	}
 	return ""

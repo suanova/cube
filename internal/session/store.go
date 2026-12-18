@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"sync/atomic"
@@ -17,6 +18,7 @@ type Store struct {
 	projectDir string
 	project    *projectIdentity
 	workspace  string
+	memory     *memoryStore
 	closed     atomic.Bool
 }
 
@@ -49,6 +51,13 @@ func (s *Store) initPathLock() (*Store, error) {
 func (s *Store) Close() error {
 	s.closed.Store(true)
 	return nil
+}
+
+func (s *Store) withLock(ctx context.Context, id string, fn func() error) error {
+	if s.isMemory() {
+		return fn()
+	}
+	return (library{root: s.projectDir}).withLock(ctx, id, fn)
 }
 
 func (s *Store) check(ctx context.Context) error {
@@ -119,37 +128,61 @@ func (s *Store) create(ctx context.Context, opts CreateOptions, draft bool) (*Se
 	if opts.CreatedAt.IsZero() {
 		opts.CreatedAt = time.Now()
 	}
-	validation := EventValidationContext{}
 	if opts.Parent != nil {
 		if err := ValidateStorageID(opts.Parent.Session); err != nil {
 			return nil, err
 		}
-		parent, err := s.readEvents(ctx, opts.Parent.Session, nil)
-		if err != nil {
-			return nil, err
+		if opts.Parent.Session == opts.ID {
+			return nil, fmt.Errorf("cyclic parent session %q", opts.ID)
 		}
-		ancestors := []string{opts.Parent.Session}
-		if link := parent.projection.Identity().Parent; link != nil {
-			ancestors = append(ancestors, parent.validation.ParentAncestors[link.Session]...)
+		// Walk parent chain to confirm the parent exists and cannot form a cycle.
+		seen := map[string]bool{opts.ID: true}
+		for cur := opts.Parent.Session; cur != ""; {
+			if seen[cur] {
+				return nil, fmt.Errorf("cyclic parent session %q", cur)
+			}
+			seen[cur] = true
+			proj, err := s.Read(ctx, cur)
+			if err != nil {
+				return nil, err
+			}
+			if link := proj.Identity().Parent; link != nil {
+				cur = link.Session
+			} else {
+				break
+			}
 		}
-		validation.ParentAncestors = map[string][]string{opts.Parent.Session: ancestors}
 	}
 	create := Event{Seq: 1, Type: EventSessionCreate, SchemaVersion: 1, Time: opts.CreatedAt.UnixMilli(),
 		Payload: SessionCreatePayload{ProjectID: s.projectID, Workspace: opts.Workspace,
 			InitialCWD: opts.InitialCWD, AgentID: opts.AgentID, Config: opts.Config, Parent: opts.Parent}}
 	if draft {
-		prepared, err := s.prepareSession(ctx, "create", opts.ID, create, validation)
+		prepared, err := s.prepareSession(ctx, "create", opts.ID, create)
 		if err != nil {
 			return nil, err
 		}
 		writer := prepared.owner
-		writer.state.projection, writer.state.validation = prepared.projection, prepared.validation
+		writer.memory = s.memory
+		writer.state.projection = prepared.projection
 		return &Session{store: s, writer: writer, draft: true}, nil
+	}
+	if s.isMemory() {
+		prepared, err := s.prepareSession(ctx, "create", opts.ID, create)
+		if err != nil {
+			return nil, err
+		}
+		writer := prepared.owner
+		writer.memory = s.memory
+		writer.state.projection = prepared.projection
+		if err := s.memory.create(opts.ID, prepared.projection); err != nil {
+			return nil, err
+		}
+		return &Session{store: s, writer: writer}, nil
 	}
 	var writer *eventSession
 	err := (library{root: s.projectDir}).withLock(ctx, opts.ID, func() error {
 		var err error
-		writer, err = s.createSession(ctx, "create", opts.ID, create, validation)
+		writer, err = s.createSession(ctx, "create", opts.ID, create)
 		return err
 	})
 	if err != nil {
@@ -164,6 +197,16 @@ func (s *Store) Open(ctx context.Context, id string) (*Session, error) {
 	if err := s.checkID(ctx, id); err != nil {
 		return nil, err
 	}
+	if s.isMemory() {
+		proj, err := s.memory.open(id)
+		if err != nil {
+			return nil, err
+		}
+		st := newEventState()
+		st.projection = proj
+		writer := &eventSession{id: id, path: "", memory: s.memory, state: st}
+		return &Session{store: s, writer: writer}, nil
+	}
 	var writer *eventSession
 	err := (library{root: s.projectDir}).withLock(ctx, id, func() error {
 		var err error
@@ -176,10 +219,13 @@ func (s *Store) Open(ctx context.Context, id string) (*Session, error) {
 	return &Session{store: s, writer: writer}, nil
 }
 
-// ForkOptions selects an inclusive event prefix; Seq zero copies the whole log.
+// ForkOptions selects a fork point. Seq zero defaults to the active Head
+// (or all events when FullTree is true). By default FullTree is false and Fork
+// extracts only the clean ancestor path 1 -> ... -> Seq.
 type ForkOptions struct {
-	ID  string // generated when omitted
-	Seq uint64
+	ID       string // generated when omitted
+	Seq      uint64
+	FullTree bool
 }
 
 // Fork publishes the current session if needed, then copies its committed history.
@@ -197,10 +243,13 @@ func (s *Store) Fork(ctx context.Context, id string, opts ForkOptions) (*Session
 	if opts.ID == "" {
 		opts.ID = NewSessionID()
 	}
+	if s.isMemory() {
+		return s.forkMemory(ctx, id, opts)
+	}
 	var writer *eventSession
 	err := (library{root: s.projectDir}).withLock(ctx, opts.ID, func() error {
 		var err error
-		writer, err = s.forkSession(ctx, id, opts.ID, opts.Seq, time.Now())
+		writer, err = s.forkSession(ctx, id, opts.ID, opts.Seq, opts.FullTree, time.Now())
 		return err
 	})
 	if err != nil {
@@ -215,12 +264,22 @@ func (s *Store) Get(ctx context.Context, id string) (Overview, error) {
 	if err := s.checkID(ctx, id); err != nil {
 		return Overview{}, err
 	}
+	if s.isMemory() {
+		proj, err := s.memory.read(id)
+		if err != nil {
+			return Overview{}, err
+		}
+		return overviewOf(id, proj), nil
+	}
 	return s.overview(ctx, id)
 }
 
 func (s *Store) List(ctx context.Context, query ListQuery) (ListPage, error) {
 	if err := s.check(ctx); err != nil {
 		return ListPage{}, err
+	}
+	if s.isMemory() {
+		return s.listMemory(ctx, query)
 	}
 	return s.listOverviews(ctx, query)
 }
@@ -238,6 +297,9 @@ func (s *Store) SetAttrs(ctx context.Context, id string, patch AttrsPatch) error
 	if err := s.checkID(ctx, id); err != nil {
 		return err
 	}
+	if s.isMemory() {
+		return s.memory.setAttrs(id, patch)
+	}
 	return (library{root: s.projectDir}).withLock(ctx, id, func() error {
 		if _, err := os.Stat(s.eventsPath(id)); err != nil {
 			return err
@@ -247,10 +309,28 @@ func (s *Store) SetAttrs(ctx context.Context, id string, patch AttrsPatch) error
 	})
 }
 
-// Delete moves a closed, unpinned session to trash; it does not purge it.
-func (s *Store) Delete(ctx context.Context, id string) error {
+// DeleteOptions configures how Store.Delete removes a session.
+type DeleteOptions struct {
+	// Permanent bypasses trash and permanently removes the session immediately
+	// (or removes an already-trashed session). Irreversible.
+	Permanent bool
+}
+
+// Delete removes an idle, unpinned session. By default it moves the session to
+// trash (7-day retention, recoverable via Restore). With DeleteOptions{Permanent: true},
+// it skips trash and permanently removes the session along with its cached overview.
+func (s *Store) Delete(ctx context.Context, id string, opts DeleteOptions) error {
 	if err := s.checkID(ctx, id); err != nil {
 		return err
+	}
+	if opts.Permanent {
+		if s.isMemory() {
+			return s.memory.purge(id)
+		}
+		return (library{root: s.projectDir}).purgeNow(ctx, id)
+	}
+	if s.isMemory() {
+		return s.memory.trash(id, time.Now())
 	}
 	return (library{root: s.projectDir}).trash(ctx, id, time.Now())
 }
@@ -258,6 +338,9 @@ func (s *Store) Delete(ctx context.Context, id string) error {
 func (s *Store) Restore(ctx context.Context, id string) error {
 	if err := s.checkID(ctx, id); err != nil {
 		return err
+	}
+	if s.isMemory() {
+		return s.memory.restore(id)
 	}
 	return (library{root: s.projectDir}).restore(ctx, id)
 }
@@ -270,6 +353,15 @@ func (s *Store) Clean(ctx context.Context, opts CleanOptions) (CleanResult, erro
 		if err := ValidateStorageID(id); err != nil {
 			return CleanResult{}, err
 		}
+	}
+	if opts.Limit < 0 || opts.Limit > maxCleanLimit {
+		return CleanResult{}, fmt.Errorf("clean limit must be between 1 and %d", maxCleanLimit)
+	}
+	if opts.InactiveAfter < 0 {
+		return CleanResult{}, errors.New("negative retention age")
+	}
+	if s.isMemory() {
+		return CleanResult{}, nil
 	}
 	return s.clean(ctx, opts)
 }

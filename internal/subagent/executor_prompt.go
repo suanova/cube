@@ -7,7 +7,6 @@ import (
 	"github.com/genai-io/san/internal/core"
 	"github.com/genai-io/san/internal/core/system"
 	"github.com/genai-io/san/internal/skill"
-	"github.com/genai-io/san/internal/todo"
 	"github.com/genai-io/san/internal/tool"
 )
 
@@ -80,14 +79,13 @@ var toolActivityParams = map[string]string{
 	"PowerShell": "command",
 	"WebFetch":   "url",
 	"WebSearch":  "query",
-	"TaskCreate": "subject",
-	"TaskUpdate": "taskId",
-	"TaskGet":    "taskId",
 }
 
-func formatToolActivityLimit(tracker *todo.Store, toolName string, params map[string]any, maxChars int) string {
+const defaultToolActivityMaxChars = 512
+
+func formatToolActivityLimit(toolName string, params map[string]any, maxChars int) string {
 	if toolName == "Agent" {
-		if label := formatAgentActivity(params); label != "" {
+		if label := formatAgentActivity(params, maxChars); label != "" {
 			return label
 		}
 		return toolName
@@ -105,11 +103,6 @@ func formatToolActivityLimit(tracker *todo.Store, toolName string, params map[st
 		return truncateToolActivity(label, maxChars)
 	}
 
-	// Task tools: show "TaskXxx(#id subject)" by looking up subject from store
-	if label := formatTaskToolActivity(tracker, toolName, params); label != "" {
-		return label
-	}
-
 	paramKey, ok := toolActivityParams[toolName]
 	if !ok {
 		return fmt.Sprintf("%s()", toolName)
@@ -120,12 +113,13 @@ func formatToolActivityLimit(tracker *todo.Store, toolName string, params map[st
 		return fmt.Sprintf("%s()", toolName)
 	}
 
+	value = strings.Join(strings.Fields(value), " ")
 	return fmt.Sprintf("%s(%s)", toolName, truncateToolActivity(value, maxChars))
 }
 
 func truncateToolActivity(value string, maxChars int) string {
 	if maxChars <= 0 {
-		maxChars = 60
+		maxChars = defaultToolActivityMaxChars
 	}
 	if text := []rune(value); len(text) > maxChars {
 		return string(text[:maxChars-1]) + "…"
@@ -133,53 +127,16 @@ func truncateToolActivity(value string, maxChars int) string {
 	return value
 }
 
-// formatTaskToolActivity formats task tool calls with "#id subject" display.
-func formatTaskToolActivity(tracker *todo.Store, toolName string, params map[string]any) string {
-	switch toolName {
-	case "TaskCreate":
-		subject, _ := params["subject"].(string)
-		if subject == "" {
-			return ""
-		}
-		if len(subject) > 50 {
-			subject = subject[:47] + "..."
-		}
-		return fmt.Sprintf("TaskCreate(%s)", subject)
-
-	case "TaskUpdate", "TaskGet":
-		taskID, _ := params["taskId"].(string)
-		if taskID == "" {
-			return ""
-		}
-		subject := ""
-		if tracker != nil {
-			if t, ok := tracker.Get(taskID); ok {
-				subject = t.Subject
-			}
-		}
-		if subject != "" {
-			if len(subject) > 40 {
-				subject = subject[:37] + "..."
-			}
-			return fmt.Sprintf("%s(#%s %s)", toolName, taskID, subject)
-		}
-		return fmt.Sprintf("%s(#%s)", toolName, taskID)
-
-	default:
-		return ""
-	}
-}
-
-func formatAgentActivity(params map[string]any) string {
+func formatAgentActivity(params map[string]any, maxChars int) string {
 	requestedName, _ := params["name"].(string)
 	agentName := requestedName
 	desc, _ := params["description"].(string)
+	desc = strings.Join(strings.Fields(desc), " ")
 	if desc == "" {
 		desc, _ = params["prompt"].(string)
-		if len(desc) > 40 {
-			desc = desc[:37] + "..."
-		}
+		desc = strings.Join(strings.Fields(desc), " ")
 	}
+	desc = truncateToolActivity(desc, maxChars)
 
 	agentName = displayAgentName(agentName)
 	if desc == "" {

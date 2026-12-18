@@ -15,6 +15,7 @@ import (
 	"github.com/genai-io/san/internal/hook"
 	"github.com/genai-io/san/internal/mcp"
 	"github.com/genai-io/san/internal/plugin"
+	"github.com/genai-io/san/internal/runtime/reminder"
 	"github.com/genai-io/san/internal/setting"
 	"github.com/genai-io/san/internal/tool"
 	"github.com/genai-io/san/internal/tool/toolresult"
@@ -63,7 +64,7 @@ func (s *acpSession) prompt(ctx context.Context, turn *acp.Turn, req protocol.Pr
 	history := s.runtime.Messages()
 	if !s.runtime.Active() {
 		projection := s.nativeSession.Session.Snapshot()
-		history = projection.ActiveMessages()
+		history = projection.Messages()
 	}
 	// Select against what the user typed, but attach to the expanded command.
 	userInput := core.UserMessage(text.String(), nil)
@@ -93,7 +94,7 @@ func (s *acpSession) prompt(ctx context.Context, turn *acp.Turn, req protocol.Pr
 			return response, err
 		}
 		projection := s.nativeSession.Session.Snapshot()
-		if len(projection.ActiveMessages()) > 0 {
+		if len(projection.Messages()) > 0 {
 			if _, err := s.runtime.Resume(s.runtimeBuildParams); err != nil {
 				return response, err
 			}
@@ -133,6 +134,7 @@ func (s *acpSession) prompt(ctx context.Context, turn *acp.Turn, req protocol.Pr
 	if ctx.Err() != nil {
 		return protocol.PromptResponse{StopReason: protocol.StopReasonCancelled}, nil
 	}
+	s.reminders.RequeueProvider(reminder.ProviderEnvironment)
 	msg := s.reminders.PrepareInput(prepared.Message)
 	if err := s.runtime.SendInput(runtime.PendingInput{Message: msg, Completion: prepared.Completion, FromUser: true, RecallQuery: userInput.Text()}); err != nil {
 		return response, err
@@ -184,6 +186,7 @@ func (s *acpSession) prompt(ctx context.Context, turn *acp.Turn, req protocol.Pr
 						recordErr = errors.Join(recordErr, e.Result.Finalization.Wait(context.Background()))
 					}
 					if continuation != "" && recordErr == nil && ctx.Err() == nil {
+						s.reminders.RequeueProvider(reminder.ProviderEnvironment)
 						if err := s.runtime.Send(s.reminders.PrepareInput(core.UserMessage(continuation, nil))); err != nil {
 							return response, err
 						}

@@ -10,14 +10,15 @@ Slash commands are typed directly in the TUI input box. They trigger local UI ac
 | `/models` | Select model and manage provider connections |
 | `/persona` | Switch the active persona (alias: `/identity`) |
 | `/clear` | Clear chat history |
-| `/fork` | Fork the current conversation; running background tasks stay in the original session |
-| `/resume` | Resume a previous session |
+| `/tree` | Browse and switch branches in this session (`/tree label <name>` \| `clear` bookmarks the current head) |
+| `/fork` | Fork the active branch into a new independent session |
+| `/resume` | Resume a previous session (`/resume named` opens named sessions only; press `Tab` to toggle, `Ctrl+D` twice to delete permanently) |
 | `/history` | Browse session history and expand tool results |
-| `/help` | Show available commands |
+| `/help` | Show commands grouped by task, then skills, custom commands and keys |
 | `/tools` | Enable / disable tools |
-| `/plan` | Enter plan mode |
 | `/skills` | Manage skill states |
 | `/agents` | Manage agents |
+| `/tasks` | Inspect background tasks, review approvals and stop a task |
 | `/context` | Show what is filling the context window; `/context limit <window> <output>` \| `reset` overrides it |
 | `/compact` | Compress conversation history |
 | `/btw <question>` | Ask a side question, even mid-turn, without adding it to the conversation |
@@ -34,6 +35,12 @@ Slash commands are typed directly in the TUI input box. They trigger local UI ac
 | `/loop` | Schedule recurring or one-shot prompts and manage loop jobs |
 | `/flow` | Describe a goal to generate a blueprint for Review; `run <name>` launches a saved blueprint. Inspect, retry and stop through explicit subcommands. |
 | `/search` | Select search engine for web search |
+| `/settings` | Configure appearance, permissions and other settings |
+| `/autopilot` | Configure the autopilot copilot (steers, system prompt, mission) |
+| `/goal` | State a goal and let autopilot drive until it's met (`/goal <text>`, `/goal clear`) |
+| `/name` | Name this session; in a group also sets your member name (`--role TEXT`) |
+| `/group` | Team up with your other sessions and message them |
+| `/quit` | Exit the application (`/exit` also works) |
 
 `/reflect memory` replaces `/memory update`; the old command is no longer accepted.
 
@@ -61,3 +68,15 @@ Slash commands are typed directly in the TUI input box. They trigger local UI ac
 - `/loop` has a dedicated reference page: see [Loop Scheduling Command](./loop.md).
 
 See [Testing slash commands](../operations/command-testing.md#slash-commands) for package tests and interactive checks.
+
+## Custom command templates
+
+Markdown files under `~/.cube/commands/` and `.cube/commands/` expand positional placeholders before submission (using shell-style quoting, with whitespace fallback when quotes are unclosed):
+
+- `$1`, `$2`, … — positional arguments
+- `$@` — parsed arguments joined by spaces
+- `$ARGUMENTS` — raw trimmed argument string
+- `${1:-default}`, `${@:-default}`, `${ARGUMENTS:-default}` — fallback when missing or empty
+- `${@:N}`, `${@:N:L}` — argument slices from 1-based index `N`
+
+Prefix a recognized placeholder with `\` (for example `\$1`, `\$@`) to keep it literal. Unrecognized `$VAR` references are left untouched.

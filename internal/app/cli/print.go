@@ -14,10 +14,22 @@ import (
 	"github.com/genai-io/san/internal/runtime"
 	"github.com/genai-io/san/internal/setting"
 	"github.com/genai-io/san/internal/task"
+	"github.com/genai-io/san/internal/tool"
 )
 
+// PrintOptions configures non-interactive --print execution.
+type PrintOptions struct {
+	Persona   string
+	Format    PrintFormat
+	NoSession bool
+}
+
 // Print streams one response and shuts down tasks started by the turn.
-func Print(userMessage, personaName string) (err error) {
+func Print(userMessage string, opts PrintOptions) (err error) {
+	outFormat, err := ParsePrintFormat(string(opts.Format))
+	if err != nil {
+		return err
+	}
 	defer func() {
 		if stopErr := task.Default().Shutdown(); stopErr != nil {
 			err = errors.Join(err, stopErr)
@@ -35,11 +47,11 @@ func Print(userMessage, personaName string) (err error) {
 		return err
 	}
 	warnUntrustedWorkspace(cwd)
-	params, err := buildPrintParams(cwd, personaName)
+	params, err := buildPrintParams(cwd, opts.Persona)
 	if err != nil {
 		return err
 	}
-	if personaName != "" && params.ModelID != "" {
+	if opts.Persona != "" && params.ModelID != "" {
 		if models, err := llmProvider.ListModels(ctx); err == nil {
 			for _, m := range models {
 				if m.ID == params.ModelID {
@@ -50,7 +62,10 @@ func Print(userMessage, personaName string) (err error) {
 		}
 	}
 	params.Provider, params.ModelID = llmProvider, modelID
-	res, err := runRecordedPrint(ctx, params, core.UserMessage(userMessage, nil), func(text string) { fmt.Print(text) })
+	if outFormat == PrintFormatJSON {
+		return runPrintJSON(ctx, params, core.UserMessage(userMessage, nil), opts.NoSession, os.Stdout)
+	}
+	_, res, err := runPrint(ctx, params, core.UserMessage(userMessage, nil), opts.NoSession, func(text string) { fmt.Print(text) })
 	if err != nil {
 		return err
 	}
@@ -86,13 +101,24 @@ func buildPrintParams(cwd, personaName string) (runtime.BuildParams, error) {
 		memory = setting.MemoryStoreFor(cwd)
 	}
 	policy := runtime.PermissionPolicy{Settings: settings, Session: permissions}
+	disabled := setting.WithDefaultDisabledTools(settings.DisabledTools)
+	// Headless print mode has no interactive user, skill registry, subagent
+	// executor, cron loop, or group membership; prune tools that can never succeed.
+	for _, name := range []string{
+		tool.ToolAskUserQuestion, tool.ToolSkill, tool.ToolAgent,
+		tool.ToolAgentStop, tool.ToolSendMessage, tool.ToolCron,
+	} {
+		disabled[name] = true
+	}
 	return runtime.BuildParams{
-		AutoMemory:    runtime.AutoMemoryConfig{Store: memory, Recall: settings.MemoryRecall(), IndexLimits: settings.MemoryPreview()},
-		ModelID:       settings.Model,
-		MaxTokens:     setting.DefaultMaxTokens,
-		CWD:           cwd,
-		Persona:       parts,
-		DisabledTools: setting.WithDefaultDisabledTools(settings.DisabledTools),
+		AutoMemory:       runtime.AutoMemoryConfig{Store: memory, Recall: settings.MemoryRecall(), IndexLimits: settings.MemoryPreview()},
+		CompactionPolicy: setting.New(settings).Compaction,
+		ModelID:          settings.Model,
+		MaxTokens:        setting.DefaultMaxTokens,
+		CWD:              cwd,
+		DocsDir:          runtime.EnsureDocsDir(),
+		Persona:          parts,
+		DisabledTools:    disabled,
 		// Headless uses the same effective policy; prompts become refusals.
 		PermissionRules:  policy.Decide,
 		CanApproveByHook: policy.CanApproveByHook,

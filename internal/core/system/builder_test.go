@@ -28,6 +28,16 @@ func TestBuildEnvironmentOmitsGitBranch(t *testing.T) {
 	}
 }
 
+func TestBuildEnvironmentStaticOmitsVolatileFields(t *testing.T) {
+	body := renderEnvironment(Environment{Shell: "bash"})
+	if !strings.Contains(body, "platform:") || !strings.Contains(body, "shell: bash") {
+		t.Fatalf("static environment lost platform/shell: %q", body)
+	}
+	if strings.Contains(body, "date:") || strings.Contains(body, "cwd:") {
+		t.Fatalf("static environment must omit volatile date/cwd: %q", body)
+	}
+}
+
 func TestBuildPromptCaching(t *testing.T) {
 	sys := Build(core.ScopeMain,
 		WithEnvironment(Environment{Cwd: "/tmp/test"}),
@@ -116,6 +126,24 @@ func TestBuildPromptEmptyOptionsExcluded(t *testing.T) {
 	}
 	if strings.Contains(prompt, "<agents>") {
 		t.Error("empty agents should not produce <agents> tag")
+	}
+	if strings.Contains(prompt, "<docs>") {
+		t.Error("empty docsDir should not produce <docs> tag")
+	}
+}
+
+func TestBuildDocsSectionMainOnly(t *testing.T) {
+	mainPrompt := Build(core.ScopeMain, WithDocsDir("/home/user/.cube/docs")).Prompt()
+	if !strings.Contains(mainPrompt, "<docs>") ||
+		!strings.Contains(mainPrompt, "Cube docs under /home/user/.cube/docs") ||
+		!strings.Contains(mainPrompt, "guides/configuration.md") ||
+		!strings.Contains(mainPrompt, "concepts/persona.md") {
+		t.Fatalf("main prompt missing docs index: %s", mainPrompt)
+	}
+
+	subPrompt := Build(core.ScopeSubagent, WithDocsDir("/home/user/.cube/docs")).Prompt()
+	if strings.Contains(subPrompt, "<docs>") {
+		t.Fatalf("subagent prompt should omit <docs>: %s", subPrompt)
 	}
 }
 
@@ -217,10 +245,11 @@ func TestSystemUseDropRefresh(t *testing.T) {
 
 func TestCachedTemplatesNonEmpty(t *testing.T) {
 	for name, body := range map[string]string{
-		"cachedIdentity": cachedIdentity,
-		"cachedBehavior": cachedBehavior,
-		"cachedRules":    cachedRules,
-		"cachedCompact":  cachedCompact,
+		"cachedIdentity":      cachedIdentity,
+		"cachedBehavior":      cachedBehavior,
+		"cachedRules":         cachedRules,
+		"cachedCompact":       cachedCompact,
+		"cachedCompactUpdate": cachedCompactUpdate,
 	} {
 		if body == "" {
 			t.Errorf("%s should be non-empty after init()", name)
@@ -231,11 +260,45 @@ func TestCachedTemplatesNonEmpty(t *testing.T) {
 func TestCompactPrompt(t *testing.T) {
 	prompt := CompactPrompt()
 	for _, want := range []string{
+		"Do NOT continue the conversation",
+		"### Done",
+		"### In Progress",
+		"### Blocked",
+		"## Key Decisions",
 		"Latest user decisions, scoped approvals, accepted known issues",
 		"Mark superseded constraints or blockers",
+		"<current-turn-prefix>",
+		"Reference file paths and symbol names instead of pasting full code blocks",
 	} {
 		if !strings.Contains(prompt, want) {
 			t.Errorf("compaction prompt missing %q", want)
 		}
+	}
+
+	update := CompactUpdatePrompt()
+	for _, want := range []string{
+		"Do NOT continue the conversation",
+		"<previous-summary>",
+		"<conversation>",
+		"Move completed items from `In Progress` to `Done`",
+		"Consolidate older completed items in `Done` into concise one-liners",
+		"## Key Decisions",
+	} {
+		if !strings.Contains(update, want) {
+			t.Errorf("compaction update prompt missing %q", want)
+		}
+	}
+
+	if got := ResolveCompactPrompt(nil, false); got != prompt {
+		t.Fatalf("ResolveCompactPrompt(nil, false) did not return CompactPrompt")
+	}
+	if got := ResolveCompactPrompt(nil, true); got != update {
+		t.Fatalf("ResolveCompactPrompt(nil, true) did not return CompactUpdatePrompt")
+	}
+	custom := func() core.CompactionPolicy {
+		return core.CompactionPolicy{Prompt: "Custom", Prompts: map[string]string{"Custom": "Custom compact."}}
+	}
+	if got := ResolveCompactPrompt(custom, true); got != "Custom compact." {
+		t.Fatalf("ResolveCompactPrompt(custom, true) = %q, want custom prompt", got)
 	}
 }

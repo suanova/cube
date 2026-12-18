@@ -57,7 +57,7 @@ func BenchmarkACPPrompt(b *testing.B) {
 				checkMessages := func(s *acpSession, want int) {
 					b.Helper()
 					projection := s.nativeSession.Session.Snapshot()
-					if got := len(projection.ActiveMessages()); got != want {
+					if got := len(projection.Messages()); got != want {
 						b.Fatalf("durable history: got %d messages, want %d", got, want)
 					}
 					if err := s.nativeSession.Session.Err(); err != nil {
@@ -105,7 +105,7 @@ func BenchmarkACPPrompt(b *testing.B) {
 					delete(f.host.sessions, id)
 					f.host.mu.Unlock()
 					// Retain only the fixed seed and warmup between iterations.
-					if err := seed.nativeSession.Store.Delete(f.ctx, string(id)); err != nil {
+					if err := seed.nativeSession.Store.Delete(f.ctx, string(id), session.DeleteOptions{}); err != nil {
 						b.Fatal(err)
 					}
 					f.mu.Lock()

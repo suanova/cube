@@ -10,9 +10,11 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/genai-io/san/internal/core"
 	"github.com/genai-io/san/internal/infra/atomicfile"
 	"github.com/genai-io/san/internal/runtime/reminder"
 	"github.com/genai-io/sdk-go/pkg/ai"
@@ -32,6 +34,8 @@ type Overview struct {
 	LastPrompt string `json:"last_prompt,omitempty"`
 	Model      string `json:"model,omitempty"`
 	Messages   int    `json:"messages"`
+	Head       uint64 `json:"head,omitempty"`
+	Branches   int    `json:"branches,omitempty"`
 	CreatedAt  int64  `json:"created_at"`
 	// LastActive is the later of creation and the last message.append. Catalogue,
 	// state and annotation events, opening and reading do not count.
@@ -42,8 +46,16 @@ const lastPromptRunes = 200
 
 func overviewOf(sessionID string, p *Projection) Overview {
 	id, state, cfg := p.Identity(), p.State(), p.Config()
-	s := Overview{SessionID: sessionID, AgentID: id.AgentID, Workspace: id.Workspace, InitialCWD: id.InitialCWD,
-		Messages: len(p.data.Messages), CreatedAt: p.data.Events[0].Time}
+	s := Overview{
+		SessionID:  sessionID,
+		AgentID:    id.AgentID,
+		Workspace:  id.Workspace,
+		InitialCWD: id.InitialCWD,
+		Messages:   len(p.data.Messages),
+		Head:       p.Head(),
+		Branches:   p.BranchCount(),
+		CreatedAt:  p.data.Events[0].Time,
+	}
 	if id.Parent != nil {
 		s.Parent = id.Parent.Session
 	}
@@ -65,14 +77,9 @@ func overviewOf(sessionID string, p *Projection) Overview {
 			break
 		}
 	}
-	for i := len(p.data.Messages) - 1; i >= 0; i-- {
-		if m := p.data.Messages[i]; m.Role == ai.RoleUser {
-			if text := strings.TrimSpace(m.Text()); text != "" {
-				s.LastPrompt = truncateRunes(text, lastPromptRunes)
-				break
-			}
-		}
-	}
+	// Only what a person typed: tool results, notices injected by workers or
+	// other sessions, and reminder blocks would preview as raw envelopes.
+	s.LastPrompt = p.LastUserPrompt()
 	return s
 }
 
@@ -108,11 +115,22 @@ func (p *Projection) userPrompt(latest bool) string {
 			}
 			text = strings.TrimSpace(prefix)
 		}
-		if text != "" {
+		if text != "" && !isEnvelope(text) && !core.IsOutputLimitResumePrompt(text) {
 			return truncateRunes(strings.Join(strings.Fields(text), " "), lastPromptRunes)
 		}
 	}
 	return ""
+}
+
+// envelopePattern matches a message that is one machine envelope from end to
+// end — <task-notification …>…</task-notification>, <agent-message …>…, and
+// the like — which some delivery paths append as a user message without an
+// event source.
+var envelopePattern = regexp.MustCompile(`^<([a-z][a-z0-9]*(?:-[a-z0-9]+)+)[\s>][\s\S]*</([a-z][a-z0-9-]*)>$`)
+
+func isEnvelope(text string) bool {
+	m := envelopePattern.FindStringSubmatch(text)
+	return m != nil && m[1] == m[2]
 }
 
 func truncateRunes(s string, n int) string {
@@ -181,7 +199,13 @@ func stampOf(path string) (stamp, error) {
 	return stamp{Size: end, LastLine: hex.EncodeToString(sum[:])}, nil
 }
 
+// overviewCacheVersion changes whenever overviewOf derives a field
+// differently, so entries built by an older binary rebuild instead of serving
+// stale rows.
+const overviewCacheVersion = 4
+
 type overviewCacheFile struct {
+	Version  int      `json:"version,omitempty"`
 	Stamp    stamp    `json:"stamp"`
 	Overview Overview `json:"overview"`
 }
@@ -199,14 +223,14 @@ func (c overviewCache) load(id string, st stamp) (Overview, bool) {
 		return Overview{}, false
 	}
 	var f overviewCacheFile
-	if strictEventJSON(data, &f) != nil || f.Stamp != st || f.Overview.SessionID != id {
+	if strictEventJSON(data, &f) != nil || f.Version != overviewCacheVersion || f.Stamp != st || f.Overview.SessionID != id {
 		return Overview{}, false
 	}
 	return f.Overview, true
 }
 
 func (c overviewCache) store(id string, st stamp, s Overview) error {
-	data, err := json.Marshal(overviewCacheFile{st, s})
+	data, err := json.Marshal(overviewCacheFile{overviewCacheVersion, st, s})
 	if err != nil {
 		return err
 	}

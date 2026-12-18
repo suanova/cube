@@ -3,7 +3,7 @@ package setting
 import (
 	"testing"
 
-	"github.com/genai-io/san/internal/infra/proc"
+	infrashell "github.com/genai-io/san/internal/infra/shell"
 )
 
 func TestWithDefaultDisabledToolsOverlay(t *testing.T) {
@@ -25,17 +25,15 @@ func TestWithDefaultDisabledToolsOverlay(t *testing.T) {
 		t.Fatalf("unexpected map: %#v", got)
 	}
 
-	// The task tracker tools ship disabled by default, and re-enabling one from
-	// the /tool panel (an explicit false) overrides that.
+	// Cron ships disabled by default, and re-enabling it from /tool (an
+	// explicit false) overrides that.
 	got = WithDefaultDisabledTools(nil)
-	for _, name := range []string{"TaskCreate", "TaskGet", "TaskUpdate"} {
-		if !got[name] {
-			t.Fatalf("%s should be disabled by default", name)
-		}
+	if !got["Cron"] {
+		t.Fatal("Cron should be disabled by default")
 	}
-	got = WithDefaultDisabledTools(map[string]bool{"TaskCreate": false})
-	if got["TaskCreate"] {
-		t.Fatal("explicit enable must override the task-tracker default")
+	got = WithDefaultDisabledTools(map[string]bool{"Cron": false})
+	if got["Cron"] {
+		t.Fatal("explicit enable must override the Cron default")
 	}
 
 	// Steering local workers is available without joining a group, but users
@@ -52,7 +50,7 @@ func TestWithDefaultDisabledToolsOverlay(t *testing.T) {
 	}
 
 	// Optional tools ship disabled and can be enabled explicitly.
-	for _, name := range []string{"AgentStop", reviewSkillTool} {
+	for _, name := range []string{"AgentStop"} {
 		if !IsDefaultDisabledTool(name) || !WithDefaultDisabledTools(nil)[name] {
 			t.Fatalf("%s should be disabled by default", name)
 		}
@@ -65,7 +63,7 @@ func TestWithDefaultDisabledToolsOverlay(t *testing.T) {
 // On a Windows that also has Git Bash, Bash ships disabled beside the default
 // PowerShell — the /tools panel turns it on.
 func TestSecondShellShipsDisabled(t *testing.T) {
-	shells := proc.Shells()
+	shells := infrashell.Shells()
 	if len(shells) < 2 {
 		t.Skip("this machine offers one shell")
 	}

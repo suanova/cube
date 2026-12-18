@@ -12,7 +12,7 @@ import (
 	"github.com/genai-io/sdk-go/pkg/ai/endpoint"
 
 	"github.com/genai-io/san/internal/core"
-	"github.com/genai-io/san/internal/infra/proc"
+	"github.com/genai-io/san/internal/infra/launcher"
 )
 
 // Signing in to the two vendors that authenticate a person rather than a
@@ -56,6 +56,9 @@ func configureSignIn(vendor catalog.Vendor, cfg *endpoint.Config) error {
 	if err != nil {
 		return err
 	}
+	if vendor.ID == copilotVendor {
+		client.Transport = newCopilotTransport(client.Transport, defaultCopilotIdentity)
+	}
 
 	cfg.APIKey = ""
 	cfg.HTTPClient = client
@@ -74,7 +77,7 @@ type authenticator struct{ vendorID string }
 
 func (a authenticator) Login(ctx context.Context, onPrompt func(LoginPrompt)) error {
 	interaction := auth.Interaction(func(_ context.Context, p auth.Prompt) error {
-		_ = proc.OpenURL(p.URL)
+		_ = launcher.OpenURL(p.URL)
 		if onPrompt != nil {
 			onPrompt(LoginPrompt{URL: p.URL, UserCode: p.UserCode})
 		}

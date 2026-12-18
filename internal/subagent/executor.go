@@ -16,15 +16,15 @@ import (
 	"github.com/genai-io/san/internal/core/system"
 	"github.com/genai-io/san/internal/hook"
 	"github.com/genai-io/san/internal/infra/log"
-	"github.com/genai-io/san/internal/infra/proc"
+	infrashell "github.com/genai-io/san/internal/infra/shell"
 	"github.com/genai-io/san/internal/llm"
 	"github.com/genai-io/san/internal/mcp"
 	"github.com/genai-io/san/internal/runtime/reminder"
 	"github.com/genai-io/san/internal/session"
 	"github.com/genai-io/san/internal/setting"
 	"github.com/genai-io/san/internal/task"
-	"github.com/genai-io/san/internal/todo"
 	"github.com/genai-io/san/internal/tool"
+	"github.com/genai-io/san/internal/tool/fs"
 	"github.com/genai-io/san/internal/tool/perm"
 	"github.com/genai-io/san/internal/tool/toolresult"
 	sdkagent "github.com/genai-io/sdk-go/pkg/agent"
@@ -49,6 +49,7 @@ type Executor struct {
 	cwd                        string
 	parentModelID              string // Parent conversation's model ID (used when inheriting)
 	defaultModel               string // Configured model for the default worker; empty inherits.
+	compactionPolicy           func() core.CompactionPolicy
 	parentPermissionModeGetter func() PermissionMode
 	hooks                      hook.Handler
 	childHooks                 func(*session.Session, llm.Provider, string) (hook.Handler, func(llm.Provider, string), func())
@@ -62,7 +63,6 @@ type Executor struct {
 	disabledToolsMu            sync.RWMutex
 	disabledTools              map[string]bool // effective global disabled tools, copied on set/read
 	tasks                      *task.RunSet
-	tracker                    *todo.Store // nil leaves the task-tracker tools unavailable
 	messaging                  bool
 	permissionResolver         func(*session.Session, bool, tool.AgentInteractionSource) tool.Resolver
 	toolContext                func(context.Context, string) context.Context
@@ -95,9 +95,9 @@ func NewExecutor(llmProvider llm.Provider, cwd string, parentModelID string, hoo
 	}
 }
 
-// SetTracker shares the owner's task tracker with workers before launching runs.
-func (e *Executor) SetTracker(tracker *todo.Store) {
-	e.tracker = tracker
+// SetCompactionPolicy supplies the owner's live policy before launching workers.
+func (e *Executor) SetCompactionPolicy(policy func() core.CompactionPolicy) {
+	e.compactionPolicy = policy
 }
 
 // ConfigureOwner binds a host's worker resources before launching any runs.
@@ -391,7 +391,7 @@ func (e *Executor) RunBackground(req tool.AgentExecRequest) (*task.AgentTask, er
 		if req.MaxSteps > 0 {
 			cfg.maxSteps = req.MaxSteps
 		}
-		run = &preparedRun{hookFactory: e.childHooks, hooks: e.hooks, store: e.store, tracker: e.tracker, parent: e.parent, originalPrompt: state.originalPrompt, reminders: state.reminders, priorFailure: string(prior.Status) + " " + prior.Error, req: next, cfg: &cfg, cwd: state.cwd, checkpoint: state, startedAt: time.Now(), hookID: "a" + generateShortID()}
+		run = &preparedRun{hookFactory: e.childHooks, hooks: e.hooks, store: e.store, parent: e.parent, originalPrompt: state.originalPrompt, reminders: state.reminders, priorFailure: string(prior.Status) + " " + prior.Error, req: next, cfg: &cfg, cwd: state.cwd, checkpoint: state, startedAt: time.Now(), hookID: "a" + generateShortID()}
 		run.req.TaskID = agentTask.GetID()
 		if err := e.admitContinuation(ctx, cancel, agentTask, prior.Attempt, run); err != nil {
 			return nil, err
@@ -625,9 +625,27 @@ func (e *Executor) buildAgent(ctx context.Context, run *preparedRun, onToolExec 
 	// pattern as the main agent.
 	sys := system.Build(core.ScopeSubagent,
 		system.WithSubagentIdentity(brief),
-		system.WithEnvironment(system.Environment{Cwd: run.currentCwd(), Shell: proc.DefaultShellName()}),
+		system.WithEnvironment(system.Environment{Cwd: run.currentCwd(), Date: time.Now().Format("2006-01-02"), Shell: infrashell.DefaultShellName()}),
 	)
 	run.system = sys
+	var subSessionID, subProvider, subTranscript string
+	if run.recording != nil {
+		subSessionID = run.recording.ID()
+		subTranscript = run.recording.Path()
+	}
+	if rc.provider != nil {
+		subProvider = rc.provider.Name()
+	}
+	configDir, skillsDir := setting.UserEnvDirs()
+	runtimeMeta := setting.RuntimeEnvMeta{
+		SessionID:      subSessionID,
+		Provider:       subProvider,
+		Model:          rc.modelID,
+		TranscriptPath: subTranscript,
+		ConfigDir:      configDir,
+		SkillsDir:      skillsDir,
+	}
+
 	var ag core.Agent
 	var callDirs sync.Map
 	adaptOpts := []tool.AdaptOption{
@@ -639,12 +657,12 @@ func (e *Executor) buildAgent(ctx context.Context, run *preparedRun, onToolExec 
 		}),
 		tool.WithToolContext(func(ctx context.Context) context.Context {
 			ctx = task.WithRunSet(task.WithSessionID(ctx, run.parentID()), e.taskPool())
-			if e.tracker != nil {
-				ctx = todo.WithStore(ctx, e.tracker)
-			}
 			if e.toolContext != nil {
 				ctx = e.toolContext(ctx, rc.config.SourceFile)
 			}
+			meta := runtimeMeta
+			meta.ProjectDir = run.currentCwd()
+			ctx = fs.AppendShellEnv(ctx, setting.RuntimeEnv(meta)...)
 			ctx = tool.WithMessageSource(ctx, "", 0)
 			snapshot := run.recording.Snapshot()
 			if source, ok := snapshot.ToolCallSource(core.ToolCallIDFromContext(ctx)); ok {
@@ -704,8 +722,8 @@ func (e *Executor) buildAgent(ctx context.Context, run *preparedRun, onToolExec 
 			Options:       llmClient.CallOptions,
 		},
 		Compaction: core.CompactionConfig{
-			Budget:    llmClient.ContextBudget,
-			Summarize: subagentCompactFunc(llmClient, run.originalPrompt, run.recording, run.reminders...),
+			Budget:    llmClient.CompactionThresholdFunc(e.compactionPolicy),
+			Summarize: subagentCompactFunc(llmClient, run.originalPrompt, run.recording, e.compactionPolicy, run.reminders...),
 		},
 		System:    sys,
 		Tools:     tools,
@@ -755,7 +773,7 @@ func fileReadToolGuidance(schemas []core.ToolSchema, mode PermissionMode) string
 	var guidance string
 	switch shell {
 	case tool.ToolBash:
-		guidance = "Read is unavailable. Read file contents with Bash using cat path, head -n 100 path, or rg -n '^' path, subject to the tool constraints."
+		guidance = bashReadFallbackGuidance(bashShell().HasCommand)
 	case tool.ToolPowerShell:
 		guidance = "Read is unavailable. Read file contents with PowerShell using Get-Content path or Get-Content path -TotalCount 100, subject to the tool constraints."
 	default:
@@ -767,23 +785,76 @@ func fileReadToolGuidance(schemas []core.ToolSchema, mode PermissionMode) string
 	return guidance
 }
 
+func bashShell() infrashell.Shell {
+	for _, sh := range infrashell.Shells() {
+		if sh.Kind != infrashell.ShellPowerShell {
+			return sh
+		}
+	}
+	return infrashell.Shell{Kind: infrashell.ShellBash}
+}
+
+func bashReadFallbackGuidance(hasCommand func(string) bool) string {
+	var cmds []string
+	if hasCommand("cat") {
+		cmds = append(cmds, "cat path")
+	}
+	if hasCommand("head") {
+		cmds = append(cmds, "head -n 100 path")
+	}
+	if hasCommand("rg") {
+		cmds = append(cmds, "rg -n '^' path")
+	} else if hasCommand("grep") {
+		cmds = append(cmds, "grep -n '^' path")
+	}
+	switch len(cmds) {
+	case 0:
+		return "Read is unavailable. Read file contents with Bash, subject to the tool constraints."
+	case 1:
+		return fmt.Sprintf("Read is unavailable. Read file contents with Bash using %s, subject to the tool constraints.", cmds[0])
+	case 2:
+		return fmt.Sprintf("Read is unavailable. Read file contents with Bash using %s or %s, subject to the tool constraints.", cmds[0], cmds[1])
+	default:
+		return fmt.Sprintf("Read is unavailable. Read file contents with Bash using %s, or %s, subject to the tool constraints.", strings.Join(cmds[:len(cmds)-1], ", "), cmds[len(cmds)-1])
+	}
+}
+
 // subagentCompactFunc summarizes the conversation on the run's own model so
 // long subagent runs survive context-window pressure instead of dying on
 // prompt-too-long. The task is re-attached verbatim after the summary: it is
 // the one message a one-shot worker cannot afford to have paraphrased.
-func subagentCompactFunc(client *llm.Client, task string, owner *session.Session, reminders ...string) func(context.Context, []core.Message) (core.Compaction, error) {
+func subagentCompactFunc(client *llm.Client, task string, owner *session.Session, policy func() core.CompactionPolicy, reminders ...string) func(context.Context, []core.Message) (core.Compaction, error) {
 	return func(ctx context.Context, msgs []core.Message) (core.Compaction, error) {
 		scope := owner.Completion(session.PurposeCompaction)
-		result := scope.Compaction("")
-		text := core.BuildCompactionText(msgs)
-		resp, err := client.Complete(ctx, system.CompactPrompt(), []core.Message{core.UserMessage(text, nil)}, nil, core.CompactMaxTokens, scope.Admission())
+		var prevRead, prevMod []string
+		if owner != nil {
+			snap := owner.Snapshot()
+			if prev := snap.LastCompactionDetails(); prev != nil {
+				prevRead, prevMod = prev.ReadFiles, prev.ModifiedFiles
+			}
+		}
+		readFiles, modifiedFiles := core.TrackedFilesForCompaction(msgs, prevRead, prevMod)
+		var details *session.CompactDetails
+		if len(readFiles) > 0 || len(modifiedFiles) > 0 {
+			details = &session.CompactDetails{
+				ReadFiles:     readFiles,
+				ModifiedFiles: modifiedFiles,
+			}
+		}
+		result := scope.Compaction("", session.CompactionOptions{
+			TokensBefore: (&ai.Request{Messages: msgs}).EstimateTokens(),
+			Details:      details,
+		})
+		text, incremental := core.PrepareCompactionText(msgs, core.CompactionTextOptions{})
+		resp, err := client.CompleteUncached(ctx, system.ResolveCompactPrompt(policy, incremental), []core.Message{core.UserMessage(text, nil)}, nil, core.CompactMaxTokens, scope.Admission())
 		if err != nil {
 			return result, err
 		}
-		summary := strings.TrimSpace(resp.Content.Text())
-		if summary == "" {
-			return result, fmt.Errorf("compaction produced empty summary")
+		summary, err := core.ValidateSummaryResponse(resp, "compaction")
+		if err != nil {
+			return result, err
 		}
+		summary = core.WithTrackedFiles(summary, readFiles, modifiedFiles)
 		result.Summary = withOriginalTask(summary, task)
 		result.Reminders = reminders
 		return result, nil
@@ -795,7 +866,7 @@ func withOriginalTask(summary, task string) string {
 	if task == "" {
 		return summary
 	}
-	return summary + "\n\nYour original task, verbatim:\n\n" + task
+	return summary + core.OriginalTaskHeader + task
 }
 
 func (r *preparedRun) taskMessage() core.Message {

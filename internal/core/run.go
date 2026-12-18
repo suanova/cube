@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,6 +37,7 @@ type agent struct {
 	inbox        chan Inbound
 	outbox       chan Event
 	onEvent      func(Event)
+	onStep       func(context.Context)
 
 	// inner holds the conversation and runs one exchange at a time.
 	inner *sdkagent.Agent
@@ -284,9 +286,11 @@ func (a *agent) Cancel() *TurnFinalization {
 
 var errStopped = errors.New("stopped")
 
-// TruncatedResumePrompt is injected when generation stops at the output limit
-// and the caller wants the model to continue in the next turn.
-const TruncatedResumePrompt = "Your response was truncated due to output token limits. Resume directly from where you left off. Do not repeat any content."
+const OutputLimitResumePrompt = "Your response was truncated due to output token limits. Resume directly from where you left off. Do not repeat any content."
+
+func IsOutputLimitResumePrompt(text string) bool {
+	return strings.TrimSpace(text) == OutputLimitResumePrompt
+}
 
 // waitForInput blocks until a queued message is owed an exchange. Signals are
 // handled on the way: SigCompact compacts in place without starting a turn, so
@@ -422,6 +426,9 @@ func (a *agent) fold(ctx context.Context, event sdkagent.Event, out *Result) {
 		}
 	}
 	a.emit(ctx, event)
+	if added, ok := event.(sdkagent.MessageAdded); ok && len(added.Message.ToolResults()) > 0 && a.onStep != nil && ctx.Err() == nil {
+		a.onStep(ctx)
+	}
 }
 
 func (a *agent) emitContextNotice(ctx context.Context) {

@@ -10,7 +10,7 @@ User asks a question      -> Auto Memory / Recall  -> Note previews in an eligib
 Completed turn or command -> Auto Memory / Update  -> Validated store change, then display-only Notice
 User asks /btw            -> By the Way             -> Display-only Notice
 Eligible turn ends        -> AutoPilot              -> Proposed next step; runtime decides
-ReviewSkill and a clean turn   -> Auto Skill             -> Validated skill change, then Notice
+Completed turn with tool/skill work -> Auto Skill        -> Validated skill change, then Notice
 ```
 
 Asides stay in the same session for Inspector. Only accepted model-facing results enter the main context.
@@ -19,10 +19,10 @@ Asides stay in the same session for Inspector. Only accepted model-facing result
 |---|---|---|---|---|
 | **Auto Memory · Recall** | A user message with enabled Recall and new candidates or a truncated index. | None. Cube reads the repository store locally. | The first request contains the index preview, already-covered IDs, and the question. | Up to five selected note IDs. Cube attaches note previews to an eligible main request. |
 | **By the Way** | Explicit `/btw <question>`. | The active main conversation's tool schemas, including enabled MCP tools, for prefix reuse. The Aside cannot execute them. | Main system prompt and active history, then a separate user message with the side instruction and question. | A text answer shown as a Notice, not sent to the main model. |
-| **AutoPilot** | An enabled decision point, such as turn end, an eligible approval review, or a user-question steer. | None. A tool under review is input data, not an available tool. | A decision-specific prompt and one task message with bounded evidence, such as the mission, recent progress, or eligible choices. | A structured decision. The runtime may accept it only under existing permissions and continuation limits. |
-| **Auto Skill** | At least one skill action is allowed, and a clean turn ends after a `ReviewSkill` request. | None. | A review prompt, configured strategy, and a bounded excerpt of the settled turn and relevant skills. | Cube validates at most one change to an agent-owned skill. The change is recorded separately from the main model's history. |
+| [Autopilot](../guides/autopilot.md#how-decisions-work) | An enabled review, shell prompt, agent question or mission event. | None. | Shared system prompt, one decision-specific task and its evidence. | A structured decision subject to runtime checks. |
+| **Auto Skill** | At least one skill action is allowed, and a clean turn ends after tool or skill execution. | None. | A review prompt, configured strategy, and a bounded excerpt of the settled turn and relevant skills. | Cube validates at most one change to an agent-owned skill. The change is recorded separately from the main model's history. |
 | **Recap** | Explicit `/recap`, or an eligible absence. Cube can prepare a recap while the terminal is unfocused. | Main tool schemas for reuse; none executed. | Main system prompt and history, then a short recap instruction and relevant status facts. | A brief status and next action shown in the UI. A prepared recap is reused only while it still describes the current conversation. |
-| **Suggestion** | When suggestions are enabled and a completed turn leaves enough context; deferred while the terminal is unfocused. | Main tool schemas for reuse; none executed. | Main system prompt and history, then an instruction to suggest the next input; includes the active mission when applicable. | An editable input hint, never submitted automatically. |
+| **Suggestion** | Outside Autopilot, when suggestions are enabled and a completed turn leaves enough context; deferred while the terminal is unfocused. | Main tool schemas for reuse; none executed. | Main system prompt and history, then an instruction to predict the user's next input. | An editable input hint, never submitted automatically. |
 | **Flow Draft** | Explicit `/flow <goal>`. | None. | Main system prompt and history, then the drafting instructions, available agents and skills, and the user's goal. | An unsaved draft in Review. Saving and running are separate user actions. |
 
 ## Auto Memory lifecycle
@@ -40,18 +40,18 @@ Natural-language input is never routed to Update based on its wording. The main 
 
 ## Recap
 
-Open `/reflect` and press `Tab` to switch to **Recap**. Select a row with `↑`/`↓` and press `Enter` to edit or save:
+Open `/reflect` and press `Tab` to switch to **Recap**:
 
 | Setting | Default | Meaning |
 |---|---:|---|
-| Time away (minutes) | 5 | Minimum time the terminal is unfocused. `-1` turns off automatic recaps. |
+| Time away | 5 | Minimum minutes the terminal is unfocused. `-1` (off) turns off automatic recaps. |
 | Turns between recaps | 3 | Minimum completed user turns since the last displayed recap (including after resume), or since the start of the session before the first recap. |
 
 Each prompt you submit counts as one turn when the main agent finishes normally. Tool calls, automatic continuations, and failed or canceled turns do not count. Older sessions without recorded turn counts start counting with the next completed user turn.
 
-Meeting the turn threshold doesn't cause a recap while you stay focused. Returning during a running turn skips the automatic recap. Preparing one early can reuse the warm prompt cache, but a result isn't shown before the away threshold. Automatic recaps need terminal focus events (in tmux, `set -g focus-events on`); `/recap` works without those events or any automatic threshold.
+Meeting the turn threshold doesn't cause a recap while you stay focused, and a draft in the composer holds it back. Returning during a running turn skips the automatic recap. Cube writes the recap ahead once you have been away for the away time or four minutes, whichever is shorter, so it reuses the warm prompt cache (the request carries the main agent's system prompt and tools); a result isn't shown before the away threshold, and a draft goes stale once the conversation moves. Work that finishes while you are away can still earn a recap. While a recap is written for you, a breathing `※` card holds its place in the transcript and settles into the summary, with Cube's measured facts (pending approvals, plan progress, mission, background tasks) beneath. Automatic recaps need terminal focus events (in tmux, `set -g focus-events on`); `/recap` works without those events or any automatic threshold.
 
-The tab saves `recap.afterMinutes` and `recap.turns` in project settings for Git repositories and user settings otherwise. If `recap.afterMinutes` is unset, the old `autoPilot.recapAfterMinutes` settings key is still honored.
+The legacy TUI saves `recap.afterMinutes` and `recap.turns` in project settings for Git repositories and user settings otherwise; the default TUI saves them in user settings, like the rest of `/reflect`. Only the changed key is written. If `recap.afterMinutes` is unset, the old `autoPilot.recapAfterMinutes` settings key is still honored.
 
 ## Context and caching
 

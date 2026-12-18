@@ -30,6 +30,7 @@ type Persona struct {
 type buildConfig struct {
 	scope    core.Scope
 	env      *Environment   // volatile footer; nil when not supplied
+	docsDir  string         // local directory of materialized Cube docs (main only)
 	persona  Persona        // per-part overrides; empty fields use the default
 	subagent *SubagentBrief // non-nil for a subagent charter
 }
@@ -67,6 +68,9 @@ func Build(scope core.Scope, opts ...Option) core.System {
 	// lives in tool schemas, so the rules part does not vary by scope or tool
 	// availability.
 	sys.Use(rulesSection(cfg.persona.Rules), caller)
+	if scope == core.ScopeMain && cfg.docsDir != "" {
+		sys.Use(docsSection(cfg.docsDir), caller)
+	}
 	if cfg.env != nil {
 		sys.Use(EnvironmentSection(*cfg.env), caller)
 	}
@@ -74,6 +78,24 @@ func Build(scope core.Scope, opts ...Option) core.System {
 	return sys
 }
 
-// CompactPrompt returns the standalone prompt for the conversation compactor.
-// Compaction is a one-shot LLM call, not a long-lived System.
+// CompactPrompt returns the built-in prompt for a first-time compaction call.
 func CompactPrompt() string { return cachedCompact }
+
+// CompactUpdatePrompt returns the built-in prompt for updating a prior briefing
+// with new conversation turns.
+func CompactUpdatePrompt() string { return cachedCompactUpdate }
+
+// ResolveCompactPrompt uses a custom configured prompt when set, otherwise
+// selects the incremental update prompt when a prior summary is being updated
+// or the initial compaction prompt.
+func ResolveCompactPrompt(policy func() core.CompactionPolicy, incremental bool) string {
+	if policy != nil {
+		if text := policy().PromptText(); text != "" {
+			return text
+		}
+	}
+	if incremental {
+		return CompactUpdatePrompt()
+	}
+	return CompactPrompt()
+}

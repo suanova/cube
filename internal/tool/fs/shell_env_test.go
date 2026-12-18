@@ -91,3 +91,42 @@ func TestShellEnvSnapshotAndConcurrentOwners(t *testing.T) {
 func WithShellEnv(ctx context.Context, env []string) context.Context {
 	return context.WithValue(ctx, shellEnvKey{}, append([]string{}, env...))
 }
+
+func TestAppendShellEnv(t *testing.T) {
+	prev := extraEnvProvider.Swap(func(context.Context) []string {
+		return []string{"CUBE_TEST_GLOBAL=leak"}
+	})
+	t.Cleanup(func() {
+		if prev == nil {
+			SetEnvProvider(nil)
+		} else {
+			extraEnvProvider.Swap(prev)
+		}
+	})
+
+	// Preserves an existing scoped provider and appends new entries.
+	base := WithShellEnvProvider(context.Background(), func(context.Context) []string {
+		return []string{"CUBE_PLUGIN_ROOT=/plugins/demo"}
+	})
+	extra := []string{"CUBE_SESSION_ID=sess-1", "CUBE_MODEL=test-model"}
+	combined := AppendShellEnv(base, extra...)
+	extra[0] = "CUBE_SESSION_ID=mutated"
+
+	env := shellEnv(combined)
+	if !slices.Contains(env, "CUBE_PLUGIN_ROOT=/plugins/demo") {
+		t.Fatalf("AppendShellEnv dropped existing scoped provider: %v", env)
+	}
+	if !slices.Contains(env, "CUBE_SESSION_ID=sess-1") || !slices.Contains(env, "CUBE_MODEL=test-model") {
+		t.Fatalf("AppendShellEnv missing appended entries: %v", env)
+	}
+	if slices.Contains(env, "CUBE_TEST_GLOBAL=leak") {
+		t.Fatal("AppendShellEnv leaked global provider")
+	}
+
+	// Without a prior scoped provider, still isolates from the global provider.
+	standalone := AppendShellEnv(context.Background(), "CUBE_SESSION_ID=sess-2")
+	env = shellEnv(standalone)
+	if !slices.Contains(env, "CUBE_SESSION_ID=sess-2") || slices.Contains(env, "CUBE_TEST_GLOBAL=leak") {
+		t.Fatalf("standalone AppendShellEnv unexpected env: %v", env)
+	}
+}

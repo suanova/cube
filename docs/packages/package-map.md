@@ -17,11 +17,10 @@ the assignment changes.
 
 | Path | Layer | Responsibility |
 | --- | --- | --- |
-| `internal/app/tui` | `app` | Bubble Tea root model, session restore and event routing, including file watcher events, cron dispatch and async hook polling. |
-| `internal/app/tui/chat` | `app` | Conversation rendering state and agent outbox observation. |
-| `internal/app/tui/input` | `app` | Text input, selectors, approvals, user-input flow. |
+| `internal/app/tui` | `app` | Interactive `tui-go` host (`Host`, declarative Flex layout, Fullscreen/Inline screen modes). |
+| `internal/app/tui/chat` | `app` | Persistent, cached conversation and dock components for `tui`. |
+| `internal/app/tui/overlay` | `app` | Anchored modal and picker overlays for `tui`. |
 | `internal/app/ask` | `app` | User request lifetimes and permission resolution shared by TUI and ACP; no rendering or transport. |
-| `internal/app/tui/widgets` | `app` | Shared terminal widgets, including input history (`widgets/history`) and completions (`widgets/suggest`). |
 | `internal/app/acp` | `app` | ACP stdio host: native sessions, turns, permissions, extensions and workers, without the TUI. |
 | `internal/app/ext` | `app` | Exposes plugin-provided extensions to hosts. |
 | `internal/app/inspector` | `app` | Transcript inspector server, replay, stream, embedded UI. |
@@ -47,10 +46,10 @@ Agent, persistence, and orchestration:
 | `internal/aside` | `feature` | Focused model calls outside the main conversation, with request snapshots and session-owned recording. |
 | `internal/reflect/memory` | `feature` | Repository memory updates, change validation, and note storage. |
 | `internal/llm` | `feature` | The active connection, the provider registry, the model store, error classification, cost tracking, and the `vendor_*` adapter reaching every vendor through `genai-io/sdk-go`. |
-| `internal/tool` | `feature` | Built-in tool schemas, registry, adapters, permission checks, execution. Subpackages hold the tool adapters, named after the capability they expose (`fs`, `agent`, `cron`, `skill`, `todo`, `web`, `ask`, `reviewskill`, `group`); `register` blank-imports them all to trigger registration; `perm` and `toolresult` are shared types. |
+| `internal/tool` | `feature` | Built-in tool schemas, registry, adapters, permission checks, execution. Subpackages hold the tool adapters, named after the capability they expose (`fs`, `agent`, `cron`, `skill`, `web`, `ask`, `group`); `register` blank-imports them all to trigger registration; `perm` and `toolresult` are shared types. |
 | `internal/session` | `feature` | Canonical project/session identity, typed events and native messages, request/state/display projections, assets, resume-directory validation, resume, fork and retention. |
 | `internal/task` | `feature` | Background task storage and shutdown, bash and agent task execution, output storage. |
-| `internal/todo` | `feature` | Agent to-do list state, background worker items, and the session-owned tracker bound to tool contexts. |
+| `internal/todo` | `feature` | Agent to-do list state and background worker items. |
 | `internal/subagent` | `feature` | Subagent registry, loading, matching, execution, storage, progress tools. |
 | `internal/flow` | `feature` | Collaboration blueprints, validation, dependency scheduling, bounded loops/fan-out and checkpoint recovery. Nodes use the existing subagent executor; task detail stays native. |
 | `internal/group` | `feature` | Groups of sessions on one machine: member files, per-member inboxes, online status from pid and process start time. |
@@ -77,7 +76,7 @@ Configuration and supporting capabilities:
 | `internal/setting/trust` | `feature` | Collects cross-feature trust findings for entrypoints; asks settings to trust clean workspaces for the session. |
 | `internal/persona` | `feature` | Persona registry (system-prompt parts, skills, settings overlay), template, paths. |
 | `internal/search` | `feature` | Search provider implementations and factory. |
-| `internal/autopilot/judge` | `feature` | Tool-free model review of gray-zone permissions and interactive Bash prompts. |
+| `internal/autopilot/judge` | `feature` | Shared [Autopilot policy and context](../guides/autopilot.md#how-decisions-work); tool-free review of permissions, shell prompts and agent questions. |
 | `internal/image` | `feature` | Image handling + `core.Image` adapter; provisional — see note in `../operations/dependency-rules.md`. |
 | `internal/upgrade` | `feature` | Replaces the running binary with a newer GitHub release by download-beside-and-rename; designed for `cube update` and the TUI background check; gated pending Cube signing. |
 
@@ -89,7 +88,10 @@ Configuration and supporting capabilities:
 | `internal/infra/secret` | `infrastructure` | Secret storage helpers. |
 | `internal/infra/filecache` | `infrastructure` | File restore/cache helpers. |
 | `internal/infra/markdown` | `infrastructure` | Markdown frontmatter parsing. |
-| `internal/infra/proc` | `infrastructure` | Cross-platform process-group / signal helpers (Unix/Windows variants) and the OS URL launcher. |
+| `internal/infra/git` | `infrastructure` | Bounded, read-only local Git worktree status and push-destination helpers. |
+| `internal/infra/launcher` | `infrastructure` | Cross-platform OS external app launchers (`OpenURL` and `$EDITOR`/`$VISUAL` commands). |
+| `internal/infra/process` | `infrastructure` | Cross-platform child process-group, signal, and PID start-time helpers (Unix/Windows). |
+| `internal/infra/shell` | `infrastructure` | Local shell discovery and command argument helpers (`bash`, `zsh`, `powershell`). |
 | `internal/infra/confdir` | `infrastructure` | Shared `.cube` configuration directory naming, and scanning config folders through symlinks. |
 | `internal/infra/atomicfile` | `infrastructure` | Temp-file-then-rename file replacement, so a reader never sees a half-written file. |
 

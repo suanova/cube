@@ -12,18 +12,21 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/genai-io/san/internal/image"
 	"github.com/genai-io/san/internal/tool"
 	"github.com/genai-io/san/internal/tool/toolresult"
+	"github.com/genai-io/sdk-go/pkg/ai"
 )
 
 const (
 	maxReadLines = 2000
 	maxLineLen   = 2000
 
-	// maxReadBytes caps the total content one Read emits into the context.
-	// The line and line-length caps alone still admit ~4MB (2000 lines ×
-	// 2000 chars); a busy minified file would blow the context in one call.
-	maxReadBytes = 256 * 1024
+	// maxReadBytes caps the total content one Read emits into the context
+	// (2000 lines or 50KB, whichever is hit first). Staying well below the
+	// 100KB post-tool overflow threshold ensures Read paginates cleanly via
+	// offset/limit instead of spilling a duplicate copy of an on-disk file.
+	maxReadBytes = 50 * 1024
 
 	// lineTruncationMarker ends every line that was cut at maxLineLen. It
 	// is documented in the Read schema so the model knows the marker is not
@@ -72,6 +75,10 @@ func (t *ReadTool) Execute(ctx context.Context, params map[string]any, cwd strin
 		return toolresult.NewErrorResult(t.Name(), "not a regular file: "+filePath)
 	}
 
+	if isImagePath(filePath) {
+		return t.readImage(ctx, filePath, info, start)
+	}
+
 	// Open file
 	file, err := os.Open(filePath)
 	if err != nil {
@@ -85,15 +92,9 @@ func (t *ReadTool) Execute(ctx context.Context, params map[string]any, cwd strin
 	if n > 0 {
 		if bytes.IndexByte(header[:n], 0) >= 0 {
 			recordFileRead(filePath, info, ctx)
-			binaryNote := "Binary file detected: " + filePath
-			if isImagePath(filePath) {
-				// Tool results are text-only for now, so be honest about the
-				// gap instead of a bare "binary" that reads like failure.
-				binaryNote = fmt.Sprintf("image file: %s (%s). Read cannot display images yet — ask the user to attach the image to a message instead", filePath, toolresult.FormatSize(info.Size()))
-			}
 			return toolresult.ToolResult{
 				Success: true,
-				Output:  binaryNote,
+				Output:  "Binary file detected: " + filePath,
 				Metadata: toolresult.ResultMetadata{
 					Title:    t.Name(),
 					Icon:     t.Icon(),
@@ -238,6 +239,34 @@ func readCappedLine(r *bufio.Reader, capBytes int) (line string, cut bool, err e
 		if !isPrefix {
 			return string(buf), total > capBytes, nil
 		}
+	}
+}
+
+func (t *ReadTool) readImage(ctx context.Context, filePath string, info os.FileInfo, start time.Time) toolresult.ToolResult {
+	att, err := image.Load(filePath)
+	if err != nil {
+		return toolresult.NewErrorResult(t.Name(), fmt.Sprintf("failed to read image %s: %v", filePath, err))
+	}
+	recordFileRead(filePath, info, ctx)
+	return toolresult.ToolResult{
+		Success: true,
+		Output:  fmt.Sprintf("image file: %s (%s, %s)", filePath, toolresult.FormatSize(info.Size()), att.Image.MediaType),
+		Images:  []ai.Image{att.Image},
+		HookResponse: map[string]any{
+			"type": "image",
+			"file": map[string]any{
+				"filePath":  filePath,
+				"mediaType": att.Image.MediaType,
+				"size":      info.Size(),
+			},
+		},
+		Metadata: toolresult.ResultMetadata{
+			Title:    t.Name(),
+			Icon:     t.Icon(),
+			Subtitle: filePath + " (image)",
+			Size:     info.Size(),
+			Duration: time.Since(start),
+		},
 	}
 }
 

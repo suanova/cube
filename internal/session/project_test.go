@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -225,8 +226,11 @@ func TestProjectIDIsDerivedFromPlaceNotFromRegistry(t *testing.T) {
 	if a.ID != b.ID || a.ID != deriveProjectID("directory", a.Key) {
 		t.Fatalf("same place, different homes: %s %s", a.ID, b.ID)
 	}
-	if deriveProjectID("git", a.Key) == a.ID {
-		t.Fatal("kind is part of identity")
+	if !strings.HasPrefix(a.ID, "--") || !strings.HasSuffix(a.ID, "--") || !strings.Contains(a.ID, filepath.Base(a.Key)) {
+		t.Fatalf("expected readable plaintext project ID, got %q", a.ID)
+	}
+	if got := deriveProjectID("git", "/Users/alice/workspace/cube/.git"); got != "--Users-alice-workspace-cube--" {
+		t.Fatalf("git project ID = %q, want --Users-alice-workspace-cube--", got)
 	}
 	// project.json describes the project; hand-editing or deleting it changes nothing.
 	path := filepath.Join(a.Root, "project.json")
@@ -244,5 +248,59 @@ func TestProjectIDIsDerivedFromPlaceNotFromRegistry(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(path); string(data) == "garbage" {
 		t.Fatal("description not refreshed")
+	}
+}
+
+func TestDeriveProjectIDLengthCap(t *testing.T) {
+	longPath := "/" + strings.Repeat("segment-with-中文/", 25)
+	id := deriveProjectID("directory", longPath)
+	if len(id) > maxProjectIDBytes {
+		t.Fatalf("len(id) = %d, exceeds %d", len(id), maxProjectIDBytes)
+	}
+	if !strings.HasPrefix(id, "--") || !strings.HasSuffix(id, "--") {
+		t.Fatalf("capped id = %q, want --...--", id)
+	}
+	if id != deriveProjectID("directory", longPath) {
+		t.Fatal("deriveProjectID is not deterministic for long paths")
+	}
+}
+
+func TestProjectDirMatchesOpenStore(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	if got := ProjectDir(""); got != "" {
+		t.Fatalf("ProjectDir empty = %q, want empty", got)
+	}
+
+	// Non-git directory.
+	dir := t.TempDir()
+	store, err := OpenStore(t.Context(), dir)
+	if err != nil {
+		t.Fatalf("OpenStore(dir): %v", err)
+	}
+	defer store.Close()
+	if got := ProjectDir(dir); got != store.ProjectDir() {
+		t.Fatalf("ProjectDir(dir) = %q, want %q", got, store.ProjectDir())
+	}
+
+	// Git repo and subdirectory share the same canonical project directory.
+	repo := t.TempDir()
+	projectTestGit(t, repo, "init")
+	sub := filepath.Join(repo, "pkg", "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitStore, err := OpenStore(t.Context(), repo)
+	if err != nil {
+		t.Fatalf("OpenStore(repo): %v", err)
+	}
+	defer gitStore.Close()
+	if got := ProjectDir(repo); got != gitStore.ProjectDir() {
+		t.Fatalf("ProjectDir(repo) = %q, want %q", got, gitStore.ProjectDir())
+	}
+	if got := ProjectDir(sub); got != gitStore.ProjectDir() {
+		t.Fatalf("ProjectDir(sub) = %q, want %q", got, gitStore.ProjectDir())
 	}
 }

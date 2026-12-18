@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/genai-io/sdk-go/pkg/ai"
 )
 
 // FileChangeDetails describes an applied Edit or Write for UI rendering.
@@ -73,8 +75,11 @@ type AgentDetails struct {
 	TaskID       string // set only for a background launch
 }
 
-// SendMessageQueuedPrefix identifies an ordinary broker receipt in live and saved results.
-const SendMessageQueuedPrefix = "Message accepted and queued for "
+// SendMessage receipt prefixes identify outcomes in live and saved results.
+const (
+	SendMessageQueuedPrefix  = "Message accepted and queued for "
+	SendMessageResumedPrefix = "Message accepted; agent "
+)
 
 // ToolResult represents the result of a tool execution
 type ToolResult struct {
@@ -83,6 +88,7 @@ type ToolResult struct {
 	Error        string           // Error message if failed
 	Metadata     ResultMetadata   // Result metadata
 	Lines        []ContentLine    // Formatted content lines (optional)
+	Images       []ai.Image       // Multimodal image blocks attached to the result (optional)
 	SkillInfo    *SkillResultInfo // Skill-specific info (for Skill tool)
 	HookResponse any              // Structured response for PostToolUse hooks (CC-compatible)
 	Details      any              // Structured result data for UI rendering

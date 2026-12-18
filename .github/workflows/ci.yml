@@ -75,7 +75,7 @@ jobs:
       - name: Build
         run: go build ./cmd/cube/
       - name: Test cmd/cube and the shell layer (process, hooks, shell tool) — integration tests are Unix-only
-        run: go test -count=1 ./cmd/cube/... ./internal/infra/proc/... ./internal/hook/... ./internal/tool/fs/...
+        run: go test -count=1 ./cmd/cube/... ./internal/infra/process/... ./internal/infra/shell/... ./internal/infra/git/... ./internal/infra/launcher/... ./internal/hook/... ./internal/tool/fs/...
       - name: ACP native pipe cancellation and framing (race, repeated)
         run: go test -race -count=10 -timeout=3m -run '^TestACPStdio' ./cmd/cube/
       - name: Test PowerShell permission classification

@@ -1,9 +1,9 @@
 # Architecture
 
 Cube is a single-binary terminal AI coding assistant. The runtime is an
-event-driven agent loop running inside a Bubble Tea TUI shell, with extension
-surfaces for skills, plugins, MCP servers, hooks, slash commands, and
-subagents.
+event-driven agent loop hosted inside a `tui-go` interactive terminal shell
+(plus headless CLI print and ACP stdio hosts), with extension surfaces for
+skills, plugins, MCP servers, hooks, slash commands, and subagents.
 
 This page is the system-level overview. For per-package design see
 [`packages/`](../packages/). For dependency rules and package-layer assignments
@@ -39,45 +39,85 @@ For a grouped capability list, see the [feature overview](../features.md).
 
 ## Runtime Model
 
-The TUI is a [Bubble Tea](https://github.com/charmbracelet/bubbletea) MVU
-loop. Three input sources feed the agent's message queue; the agent's outbox produces
-events that mutate the TUI model.
+Cube's interactive shell runs on [`github.com/genai-io/tui-go`](https://github.com/genai-io/tui-go) —
+a lightweight, line-based differential terminal UI engine purpose-built for
+streaming AI agent CLIs. It pairs a single-owner event/render loop (`tui.App`)
+with four orthogonal layout containers (`Box`, `Stack`, `ScrollView`, `List`),
+persistent cached components (`tui.Component` embedding `tui.Node`), anchored
+overlays, and dual Fullscreen/Inline backends using DEC 2026 synchronized
+line-diff rendering.
 
-```
+`tui.Host` owns all UI state on `tui.App`'s single UI goroutine. Background
+goroutines (agent streams, tool progress, permissions, cron, hooks, file
+watcher, git polling) marshal state changes onto the UI goroutine via
+`engine.Update(func() { ... })`.
+
+```text
    Source 1 (User)         Source 2 (Agents)        Source 3 (System)
-   submit                  agentDone                cronTick
-   slash command           sendMsg                  asyncHook callback
-   modal response          selfInject               file watcher
+   Composer submit         task completion          cron tick
+   slash command           SendMessage              async hook callback
+   overlay / prompt        self-learn notice        file watcher / group mail
             \                    |                       /
              \___________________|______________________/
                                  |
-                          sendToAgent()
+                           Host.Submit()
                                  v
                   ┌────────────────────────────┐
                   │           Agent            │
                   │  Append  →  Run  →  Outbox │
                   │   LLM  ↔  Tool  ↔  LLM ... │
                   └──────────────┬─────────────┘
-                                 |
-                                 v
-                          TUI observation
-                  (conv view, permission bridge,
-                   token tracker, status line)
+                                 │  engine.Update(func() { ... })
+                                 ▼
+ ┌─────────────────── Single UI Goroutine (tui.App) ────────────────────┐
+ │                                                                      │
+ │  Root (VStack)                                                       │
+ │   ├── ScrollView.PinBottom().Primary().Fill()                        │
+ │   │     └── List (virtualized O(viewport))                           │
+ │   │           ├── UserMessage        [tui.Node: cached]              │
+ │   │           ├── AssistantMessage   [tui.Node: Changed() → rebuild] │
+ │   │           └── ToolCall           [tui.Node: cached]              │
+ │   └── Dock (VStack).Min(1)                                           │
+ │         ├── Box (When/WhenSize) ──▶ Tracker / Composer / Prompt      │
+ │         └── Box (Min/WhenSize)  ──▶ StatusBar / GitBar               │
+ │                                                                      │
+ │   (Centered overlays mount above Root via engine.ShowOverlay)        │
+ └───────────────────────────────┬──────────────────────────────────────┘
+                                 │  nextScreen vs prevScreen (line diff)
+                                 ▼
+        DEC 2026 sync write: only changed rows → ESC[row;1H ESC[2K ...
 ```
 
-- Source 1 routes through `internal/app/tui/input/`.
-- Source 2 (agents → main) routes through `internal/runtime/mail/` (the shared message queue).
-- Source 3 is handled directly by `internal/app/tui/`, which polls cron and async hooks.
-- Output side renders through `internal/app/tui/chat/`.
+### How events become terminal frames
 
-The detailed walkthrough (sub-model conventions, runtime adapters, cmd
-chains, directory structure of `internal/app/`) lives in
-[`packages/app.md`](../packages/app.md). For the step-by-step trace from a
-keystroke (or cron fire, or hub event) through the agent and back to
-the terminal, see [`concepts/data-flow.md`](data-flow.md).
-For how rendered output is composed (View() layout, Markdown pipeline,
-tool blocks, scrollback vs repaint zone), see
-[`concepts/rendering.md`](rendering.md).
+1. **Single-owner event loop**: All three input sources converge on `tui.Host`
+   on `tui.App`'s single UI goroutine — user input (`internal/app/tui/`),
+   inter-agent mail (`internal/runtime/mail/`, opened as `mail.Main`), and
+   background triggers (cron, async hooks, file watcher, group inbox) via
+   `engine.Update`. Renders coalesce automatically under `tui.App`'s frame
+   throttle without locks around UI state.
+2. **Container layout + `tui.Node` caching**: Upper containers (`Stack`, `Box`,
+   `ScrollView`, `List`) own layout, conditional visibility, and viewport
+   virtualization (`O(viewport)`). Leaf `tui.Component` structs in
+   `internal/app/tui/chat/` and `internal/app/tui/overlay/` embed `tui.Node`:
+   mutating state calls `Changed()` (which also notifies any enclosing `List`
+   in `O(1)`), while unchanged leaves hit `Node.Cache` keyed by
+   `(width, theme.Version)` instead of re-rendering Markdown or diffs.
+3. **Line-level differential flush**: Each frame assembles the visible
+   `nextScreen` rows and diffs them line-by-line against `prevScreen`. Identical
+   rows emit zero bytes; changed rows write `ESC[<row>;1H` + `ESC[2K` + content
+   inside one DEC 2026 synchronized output envelope. When a node grows or
+   shrinks, only shifted terminal rows repaint while unchanged nodes stay cached
+   in memory.
+4. **Shared human-in-the-loop contract**: Tool approvals, `AskUserQuestion`, and
+   secret prompts share `internal/app/ask/` with the ACP host and mount into
+   `View.Prompt` (`*tui.BoxView`) or anchored overlays.
+
+The detailed package contract lives in [`packages/app.md`](../packages/app.md).
+For the step-by-step trace from a keystroke (or background trigger) through the
+agent and back to the terminal, see [`concepts/data-flow.md`](data-flow.md).
+For how the `tui-go` component tree, virtualized transcript, Markdown pipeline,
+and tool blocks render frames, see [`concepts/rendering.md`](rendering.md).
 
 ## Layer Model
 
@@ -91,9 +131,9 @@ cmd  →  app  →  feature  →  core  →  infrastructure
 | --- | --- |
 | `cmd` | `cmd/*` |
 | `app` | Packages beneath `internal/app` (no root package) |
-| `feature` | Business-domain packages (runtime, hook, skill, plugin, mcp, llm, tool, task, subagent, session, command, cron, persona, search, worktree, setting, runtime/mail, runtime/reminder, aside, reflect/{memory,skill,recap}, image, upgrade) |
+| `feature` | Business-domain packages (`runtime`, `runtime/mail`, `runtime/reminder`, `autopilot`, `autopilot/judge`, `aside`, `reflect/{memory,skill,recap}`, `group`, `llm`, `tool`, `session`, `task`, `todo`, `subagent`, `flow`, `cron`, `command`, `skill`, `plugin`, `mcp`, `hook`, `setting`, `setting/trust`, `persona`, `search`, `image`, `upgrade`) |
 | `core` | `internal/core` |
-| `infrastructure` | `internal/infra/{atomicfile,confdir,filecache,log,markdown,proc,secret}` |
+| `infrastructure` | `internal/infra/{atomicfile,confdir,filecache,git,launcher,log,markdown,process,secret,shell}` |
 
 Full membership list and allowed-edge rules live in
 [`operations/dependency-rules.md`](../operations/dependency-rules.md) and

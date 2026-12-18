@@ -1,14 +1,20 @@
 package fs
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/genai-io/san/internal/tool"
 	"github.com/genai-io/san/internal/tool/toolresult"
+	"github.com/genai-io/sdk-go/pkg/ai"
 )
 
 // TestRead_LineLimit_LargeFile verifies that Read respects the limit parameter
@@ -118,11 +124,11 @@ func TestReadPastEndReportsFileLength(t *testing.T) {
 func TestReadCapsTotalOutput(t *testing.T) {
 	tmpDir := t.TempDir()
 	filePath := filepath.Join(tmpDir, "huge.txt")
-	// 400 lines x ~1KB each = ~400KB, above the 256KB output cap but far
+	// 100 lines x ~1KB each = ~100KB, above the 50KB output cap but far
 	// below the 2000-line cap.
 	line := strings.Repeat("x", 1024)
 	var sb strings.Builder
-	for range 400 {
+	for range 100 {
 		sb.WriteString(line)
 		sb.WriteByte('\n')
 	}
@@ -134,30 +140,62 @@ func TestReadCapsTotalOutput(t *testing.T) {
 	if !result.Success {
 		t.Fatalf("read failed: %s", result.Error)
 	}
-	if !result.Metadata.Truncated || len(result.Lines) >= 400 {
+	if !result.Metadata.Truncated || len(result.Lines) >= 100 {
 		t.Fatalf("read should stop at the byte cap, got %d lines, truncated=%v", len(result.Lines), result.Metadata.Truncated)
 	}
 	out := result.FormatForLLM()
+	if len(out) >= 100_000 {
+		t.Fatalf("read output (%d bytes) should stay well below the 100KB spillover threshold", len(out))
+	}
 	if !strings.Contains(out, "output truncated at line") || !strings.Contains(out, "continue with offset=") {
 		t.Fatalf("truncated read must tell the model where to continue, got tail %q", out[len(out)-120:])
 	}
 }
 
-func TestReadImageFileSaysSo(t *testing.T) {
+func TestReadImageFile(t *testing.T) {
 	tmpDir := t.TempDir()
 	filePath := filepath.Join(tmpDir, "shot.png")
-	// A null byte marks it binary; the extension marks it as an image.
-	if err := os.WriteFile(filePath, []byte{0x89, 'P', 'N', 'G', 0x00, 0x01}, 0o644); err != nil {
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filePath, buf.Bytes(), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	result := (&ReadTool{}).Execute(context.Background(), map[string]any{"file_path": filePath}, tmpDir)
+	readTool := &ReadTool{}
+	result := readTool.Execute(context.Background(), map[string]any{"file_path": filePath}, tmpDir)
 	if !result.Success {
 		t.Fatalf("read failed: %s", result.Error)
 	}
+	if len(result.Images) != 1 || result.Images[0].MediaType != "image/png" || result.Images[0].Data == "" {
+		t.Fatalf("expected one png attachment, got %+v", result.Images)
+	}
 	out := result.FormatForLLM()
-	if !strings.Contains(out, "image file") || !strings.Contains(out, "attach the image") {
-		t.Fatalf("image read should explain the gap and the alternative, got %q", out)
+	if !strings.HasPrefix(out, "image file: ") || !strings.Contains(out, "image/png") {
+		t.Fatalf("unexpected image summary: %q", out)
+	}
+
+	// Verify toolAdapter forwards both the text label and the image block.
+	adapted := tool.AdaptTool(readTool, readTool.Schema(), func() string { return tmpDir })
+	res, err := adapted.Run(context.Background(), ai.ToolCall{ID: "call-img", Name: "Read", Input: `{"file_path":"shot.png"}`})
+	if err != nil {
+		t.Fatalf("adapted read failed: %v", err)
+	}
+	if !res.Content.Has(ai.BlockText) || !res.Content.Has(ai.BlockImage) {
+		t.Fatalf("adapted result missing text or image block: %+v", res.Content)
+	}
+
+	// Corrupt image files return a clear error rather than raw binary garbage.
+	corrupt := filepath.Join(tmpDir, "bad.png")
+	if err := os.WriteFile(corrupt, []byte{0x89, 'P', 'N', 'G', 0x00, 0x01}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	badRes := readTool.Execute(context.Background(), map[string]any{"file_path": corrupt}, tmpDir)
+	if badRes.Success || !strings.Contains(badRes.Error, "failed to read image") {
+		t.Fatalf("corrupt image should fail cleanly, got %+v", badRes)
 	}
 }
 
@@ -195,22 +233,21 @@ func TestEditPreservesBomAndCrlf(t *testing.T) {
 	}
 	readForEdit(t, filePath, tmpDir)
 
-	// Sequential edits, the way multiple changes land under the CC-shaped
-	// schema. old_string/new_string arrive LF-normalized like model output.
+	// Batch disjoint edits in one call; old_string/new_string arrive
+	// LF-normalized like model output.
 	result := (&EditTool{}).ExecuteApproved(context.Background(), map[string]any{
-		"file_path":  filePath,
-		"old_string": "title: old\n",
-		"new_string": "title: new\n",
+		"file_path": filePath,
+		"edits": []any{
+			map[string]any{"old_string": "title: old\n", "new_string": "title: new\n"},
+			map[string]any{"old_string": "second: keep", "new_string": "second: new"},
+		},
 	}, tmpDir)
 	if !result.Success {
-		t.Fatalf("first edit failed: %s", result.FormatForLLM())
+		t.Fatalf("edit failed: %s", result.FormatForLLM())
 	}
 	details, ok := result.Details.(toolresult.FileChangeDetails)
-	if !ok || details.EditCount != 1 || details.AddedLines != 1 || details.RemovedLines != 1 {
+	if !ok || details.EditCount != 2 || details.AddedLines != 2 || details.RemovedLines != 2 {
 		t.Fatalf("Edit details = %#v", result.Details)
-	}
-	if res := editOnce(filePath, "second: keep", "second: new", tmpDir); !res.Success {
-		t.Fatalf("second edit failed: %s", res.Error)
 	}
 	content, err := os.ReadFile(filePath)
 	if err != nil {

@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/genai-io/san/internal/core"
 	"github.com/genai-io/san/internal/infra/confdir"
 )
 
@@ -47,13 +48,7 @@ const (
 // less legible by default for users who never asked for it.
 const DefaultThinkingDisplay = ThinkingDisplayFull
 
-// DrawsThinkingBody reports whether mode draws the reasoning body. Unset counts
-// as full.
-func DrawsThinkingBody(mode string) bool {
-	return mode == "" || mode == ThinkingDisplayFull
-}
-
-// Data represents the complete San configuration.
+// Data represents the complete Cube configuration.
 type Data struct {
 	Permissions PermissionSettings `json:"permissions,omitzero"`
 	Model       string             `json:"model,omitempty"`
@@ -100,6 +95,9 @@ type Data struct {
 	// legitimately slow prompt gate (e.g. a network-backed secret scanner). A
 	// valid time.Duration string (e.g. "5s", "20s"); empty = the 5s default.
 	HookUITimeout string `json:"hookUITimeout,omitempty"`
+	// Compaction replaces the entire lower-priority policy when present.
+	Compaction *core.CompactionPolicy `json:"compaction,omitempty"`
+
 	// ContextBar toggles the visual context-usage bar ([██████░░░░] 71%) in
 	// the status line. Pointer so an explicit "off" persists distinctly from
 	// "unset"; nil (unset) means off — the bar is opt-in. The numeric
@@ -125,8 +123,11 @@ type Data struct {
 	// settings.json is applied as the highest config overlay (see
 	// ApplyPersonaOverlay).
 	Persona string `json:"persona,omitempty"`
-	// AutoSkill configures model-triggered skill evolution.
+	// AutoSkill configures background Auto Skill review.
 	AutoSkill AutoSkillSettings `json:"autoSkill,omitzero" yaml:"autoSkill,omitempty"`
+
+	// SkillUpdate opts in to automatic Auto Skill reviews. Nil inherits; absent defaults off.
+	SkillUpdate *bool `json:"skillUpdate,omitempty" yaml:"skillUpdate,omitempty"`
 	// Recap configures when automatic session summaries are shown.
 	Recap RecapSettings `json:"recap,omitzero"`
 	// AutoPilot configures the autopilot copilot: which lifecycle points it
@@ -310,31 +311,31 @@ func (a AutoPilotSettings) Equal(b AutoPilotSettings) bool {
 		a.Steers.TurnEnd == b.Steers.TurnEnd
 }
 
-// AutoSkillSettings configures skill self-learning, triggered by the model
-// through the ReviewSkill tool. Memory is separate: see Data.AutoMemory.
+// AutoSkillSettings configures background Auto Skill review. Memory is separate:
+// see Data.AutoMemory.
 type AutoSkillSettings struct {
 	Skills AutoSkillPermissions `json:"skills" yaml:"skills"`
 
 	// Strategy, when non-empty, replaces the built-in learning strategy in the
-	// reviewer prompt (edited via the /evolve Strategy entry). Empty ⇒ built-in.
+	// reviewer prompt (edited via /reflect). Empty ⇒ built-in.
 	Strategy string `json:"strategy,omitempty" yaml:"strategy,omitempty"`
 }
 
-// AutoSkillPermissions controls skill-evolving. Triggering is model-decided (the
-// ReviewSkill tool); these fields only bound what a triggered review may do. The
-// review is scoped by skill use: a turn that used a skill weighs UPDATE /
-// DELETE of that skill, a skill-free turn weighs CREATE.
+// AutoSkillPermissions bounds what a background Auto Skill review may do when
+// Data.SkillUpdate is enabled. The review is scoped by skill use: a turn that
+// used a skill weighs UPDATE / DELETE of that skill, while a skill-free turn
+// with tool work weighs CREATE.
 //
-// There is no separate on/off toggle: skill-evolving is Active when at least
-// one action is allowed. Action gates are encoded as Deny* booleans so the
-// zero value is "allow" — the Go idiom of "zero value should be a sensible
-// default" — and an omitted field gets the permissive default. (The JSON
-// codecs below still read/write an explicit `enabled` marker for
+// There is no separate on/off toggle inside AutoSkillPermissions: it is Active
+// when at least one action is allowed. Action gates are encoded as Deny*
+// booleans so the zero value is "allow" — the Go idiom of "zero value should be
+// a sensible default" — and an omitted field gets the permissive default. (The
+// JSON codecs below still read/write an explicit `enabled` marker for
 // compatibility with the pre-permission schema.)
 type AutoSkillPermissions struct {
 	// DenyCreate / DenyUpdate / DenyDelete gate the corresponding action on
 	// agent-created skills. Zero ⇒ allowed; set to true to disable that action.
-	// They bound what a model-triggered review may do to the skill set.
+	// They bound what an Auto Skill review may do to the skill set.
 	DenyCreate bool `json:"denyCreate,omitempty"`
 	DenyUpdate bool `json:"denyUpdate,omitempty"`
 	DenyDelete bool `json:"denyDelete,omitempty"`
@@ -524,11 +525,11 @@ type HookCmd struct {
 
 // SessionPermissions tracks runtime permission state for the current session.
 //
-// It is shared across goroutines: the UI goroutine rewrites the posture when
-// the user cycles the operation mode, while the agent goroutine reads it on
+// It is shared across goroutines: the UI goroutine switches the active mode
+// when the user cycles modes (Shift+Tab), while the agent goroutine reads it on
 // every tool call. Mutations go through the methods below, which hold mu;
 // readers take a Snapshot rather than reading fields directly, so one decision
-// never straddles a posture change.
+// never straddles a mode switch.
 type SessionPermissions struct {
 	mu sync.RWMutex
 
@@ -541,9 +542,6 @@ type SessionPermissions struct {
 	AllowedTools    map[string]bool
 	AllowedPatterns map[string]bool
 
-	// WorkingDirectories restricts Edit/Write operations to these directories.
-	// When non-empty, file edits outside these dirs prompt for confirmation
-	// (skipped in bypass mode). Set automatically when entering AutoAccept mode.
 	WorkingDirectories []string
 
 	// ShouldAvoidPrompts is set for headless/async subagents that cannot
@@ -586,42 +584,22 @@ func (sp *SessionPermissions) Snapshot() *SessionPermissions {
 	}
 }
 
-// ResetPosture clears the blanket allowances and returns to Normal mode. One
-// critical section, so a reader never observes a half-cleared posture.
-func (sp *SessionPermissions) ResetPosture() {
+func (sp *SessionPermissions) SetMode(mode OperationMode) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	sp.AllowAllEdits = false
 	sp.AllowAllWrites = false
 	sp.AllowAllBash = false
 	sp.AllowAllSkills = false
-	sp.Mode = ModeNormal
-}
-
-// SetMode points the session at an operation mode without touching the
-// allowances layered on top of it.
-func (sp *SessionPermissions) SetMode(mode OperationMode) {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
 	sp.Mode = mode
 }
 
-// CurrentMode reads the active mode under the lock — Snapshot for callers that
-// only need the mode, without cloning the allowances.
+// CurrentMode reads the active mode under the lock — a lighter alternative to
+// Snapshot for callers that only need the mode.
 func (sp *SessionPermissions) CurrentMode() OperationMode {
 	sp.mu.RLock()
 	defer sp.mu.RUnlock()
 	return sp.Mode
-}
-
-// GrantEditPosture auto-approves edits and writes and trusts cwd, as one
-// atomic change — the accept-edits and auto-pilot posture.
-func (sp *SessionPermissions) GrantEditPosture(cwd string) {
-	sp.mu.Lock()
-	defer sp.mu.Unlock()
-	sp.AllowAllEdits = true
-	sp.AllowAllWrites = true
-	sp.addWorkingDirectoryLocked(cwd)
 }
 
 func (sp *SessionPermissions) AllowTool(toolName string) {
@@ -665,14 +643,6 @@ func (sp *SessionPermissions) IsToolAllowed(toolName string) bool {
 func (sp *SessionPermissions) AddWorkingDirectory(dir string) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	sp.addWorkingDirectoryLocked(dir)
-}
-
-// addWorkingDirectoryLocked is the body of AddWorkingDirectory for callers
-// that already hold mu (GrantEditPosture, which grants the directory and the
-// edit allowances together).
-func (sp *SessionPermissions) addWorkingDirectoryLocked(dir string) {
-	// Avoid duplicates
 	if slices.Contains(sp.WorkingDirectories, dir) {
 		return
 	}
@@ -849,6 +819,8 @@ func (s *Data) Clone() *Data {
 	dst.AutoUpdate = clonePtr(s.AutoUpdate)
 	dst.AutoMemory = clonePtr(s.AutoMemory)
 	dst.MemoryUpdate = clonePtr(s.MemoryUpdate)
+	dst.SkillUpdate = clonePtr(s.SkillUpdate)
+	dst.Compaction = cloneCompactionPolicy(s.Compaction)
 	dst.ContextBar = clonePtr(s.ContextBar)
 	dst.GitBar = clonePtr(s.GitBar)
 	dst.BashPreviewLines = clonePtr(s.BashPreviewLines)

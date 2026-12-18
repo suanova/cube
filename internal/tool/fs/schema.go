@@ -2,9 +2,10 @@ package fs
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/genai-io/san/internal/core"
-	"github.com/genai-io/san/internal/infra/proc"
+	infrashell "github.com/genai-io/san/internal/infra/shell"
 	"github.com/genai-io/san/internal/tool"
 )
 
@@ -17,11 +18,11 @@ func (t *ReadTool) Schema() core.ToolSchema {
 		Description: fmt.Sprintf(`Reads a file from the local filesystem.
 
 - Prefer relative paths for files inside the session working directory; absolute for targets outside it
-- Reads up to %d lines from the start by default; when you already know which part of a large file you need, read just that part with offset/limit
+- Reads up to %d lines from the start by default and caps every read at %dKB; when you already know which part of a large file you need, read just that part with offset/limit
 - Read output has a line-number and tab prefix; strip it for Edit and preserve the rest exactly
 - Lines over %d characters end with “%s” and cannot be copied into an Edit
 - Do not re-read a file to verify your own Edit/Write — a failed change errors, and successful results keep your view current
-- Image files are recognized but cannot be displayed yet; ask the user to attach the image to a message instead`, maxReadLines, maxLineLen, lineTruncationMarker),
+- Supports image files (png, jpg, jpeg, gif, webp); images are returned directly as visual attachments`, maxReadLines, maxReadBytes/1024, maxLineLen, lineTruncationMarker),
 		Definition: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -47,33 +48,43 @@ func (t *ReadTool) Schema() core.ToolSchema {
 func (t *EditTool) Schema() core.ToolSchema {
 	return core.ToolSchema{
 		Name: "Edit",
-		Description: `Performs exact string replacement in a file.
+		Description: `Exact string replacement in a single file; batch disjoint edits in one call.
 
-- Requires a current view: Read first, unless successful Write/Edit already observed the file this session. Re-read after external changes.
-- old_string must match the file exactly after stripping Read's line-number prefix (preserve indentation) and must be unique — add surrounding context if not, or set replace_all to change every occurrence. Trailing-whitespace-only mismatches apply automatically; other whitespace slips fail with the actual lines echoed.
-- Apply several changes to one file with multiple Edit calls in one message; they run in order.
-- Do not Read and Edit the same file in one message.`,
+- Read the file first (unless already Read/Write/Edited this session). Do not Read and Edit the same file in one message.
+- Every edits[].old_string matches the original file uniquely (preserve indentation, strip Read's line-number prefix) unless replace_all is true.
+- Edits must not overlap; merge nearby changes into one edit instead of spanning large unchanged regions.`,
 		Definition: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"file_path": map[string]any{
 					"type":        "string",
-					"description": "Path to the file to modify. Relative paths are resolved from the current session working directory.",
+					"description": "Path to the file (relative paths resolve from the current working directory).",
 				},
-				"old_string": map[string]any{
-					"type":        "string",
-					"description": "The exact text to replace",
-				},
-				"new_string": map[string]any{
-					"type":        "string",
-					"description": "The replacement text (must differ from old_string)",
-				},
-				"replace_all": map[string]any{
-					"type":        "boolean",
-					"description": "Replace every occurrence of old_string (default false)",
+				"edits": map[string]any{
+					"type":        "array",
+					"minItems":    1,
+					"description": "Non-overlapping replacements matched against the original file.",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"old_string": map[string]any{
+								"type":        "string",
+								"description": "Exact text to replace.",
+							},
+							"new_string": map[string]any{
+								"type":        "string",
+								"description": "Replacement text (must differ from old_string; empty string deletes).",
+							},
+							"replace_all": map[string]any{
+								"type":        "boolean",
+								"description": "Replace every occurrence of old_string (default false).",
+							},
+						},
+						"required": []string{"old_string", "new_string"},
+					},
 				},
 			},
-			"required": []string{"file_path", "old_string", "new_string"},
+			"required": []string{"file_path", "edits"},
 		},
 	}
 }
@@ -119,14 +130,9 @@ func (t *ShellTool) SchemaWithDirectoryHelp(help string) core.ToolSchema {
 	name := t.Name()
 	shell, err := t.resolve()
 	if err != nil {
-		shell = proc.Shell{Kind: proc.ShellBash}
+		shell = infrashell.Shell{Kind: infrashell.ShellBash}
 	}
-	description := fmt.Sprintf(unixShellDescription, shell, help)
-	if name == tool.ToolPowerShell {
-		description = fmt.Sprintf(powerShellDescription, shell, help)
-	} else if shell.Kind == proc.ShellZsh {
-		description += "\n\nUses zsh -f (no user startup files) and inherited environment. Complex or native syntax requires review; Autopilot can review it. Tool/rule name stays Bash."
-	}
+	description := formatShellDescription(shell, name, help, shell.DiscoveryTools())
 	// The second shell is only in play once the user turns it on, so the
 	// division of labour is written there and never names a missing tool.
 	if t.second {
@@ -140,18 +146,61 @@ func (t *ShellTool) SchemaWithDirectoryHelp(help string) core.ToolSchema {
 	}
 }
 
+func formatShellDescription(shell infrashell.Shell, name, help string, tools infrashell.DiscoveryTools) string {
+	if name == tool.ToolPowerShell {
+		syntax := "Use PowerShell syntax: $env:NAME and backtick escaping."
+		if shell.IsPowerShell51() {
+			syntax += ` On 5.1, no && or ||; use ";" or "if ($?) { ... }".`
+		}
+		commands := make([]string, 0, len(tools.Files)+len(tools.Search))
+		commands = append(commands, tools.Files...)
+		commands = append(commands, tools.Search...)
+		discovery := formatDiscoveryHint(commands, tools.HasRipgrep)
+		limit := "keep output bounded"
+		if len(tools.Bounds) > 0 {
+			limit = "limit output with " + strings.Join(tools.Bounds, "/")
+		}
+		return fmt.Sprintf(powerShellDescription, shell, syntax, help, discovery, limit)
+	}
+
+	commands := make([]string, 0, len(tools.Search)+len(tools.Files))
+	commands = append(commands, tools.Search...)
+	commands = append(commands, tools.Files...)
+	discovery := formatDiscoveryHint(commands, tools.HasRipgrep)
+	bound := "keep output bounded"
+	if len(tools.Bounds) > 0 {
+		bound = "bound large output with " + strings.Join(tools.Bounds, "/")
+	}
+	description := fmt.Sprintf(unixShellDescription, shell, help, discovery, bound)
+	if shell.Kind == infrashell.ShellZsh {
+		description += "\n\nUses zsh -f (no user startup files) and inherited environment. Complex or native syntax requires review; Autopilot can review it. Tool/rule name stays Bash."
+	}
+	return description
+}
+
+func formatDiscoveryHint(commands []string, hasRipgrep bool) string {
+	joined := strings.Join(commands, "/")
+	if hasRipgrep {
+		return joined
+	}
+	if joined == "" {
+		return "rg is not on PATH"
+	}
+	return joined + "; rg is not on PATH"
+}
+
 const unixShellDescription = `Executes a %s command and returns its output.
 
 - Starts in the session cwd; do not prepend cd to it. %s; other shell state does not persist.
-- Use for discovery (rg/find/ls); bound large output with head/wc. Use Read/Edit/Write for file contents.
+- Use for discovery (%s); %s. Use Read/Edit/Write for file contents.
 - No TTY or interactive stdin: use non-interactive flags or heredocs. Read-only commands may run without approval.
 - Background processes detach; results include the process-group ID and stop commands.`
 
 const powerShellDescription = `Executes a %s command and returns its output.
 
-- Use PowerShell syntax: $env:NAME and backtick escaping. On 5.1, no && or ||; use ";" or "if ($?) { ... }".
+- %s
 - Starts in the session cwd; do not prepend Set-Location to it. %s; other shell state does not persist.
-- Use for discovery (Get-ChildItem/Select-String/rg); limit output with Select-Object -First. Use Read/Edit/Write for file contents.
+- Use for discovery (%s); %s. Use Read/Edit/Write for file contents.
 - No interactive console: use non-interactive flags. Simple read-only pipelines may run without approval.`
 
 func shellParameters() map[string]any {

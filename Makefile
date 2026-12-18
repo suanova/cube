@@ -25,7 +25,7 @@ RETRY := sh -c 'n=1; while ! "$$@"; do [ $$n -ge 5 ] && exit 1; echo "retry $$n/
 
 build:
 	@mkdir -p $(BINDIR)
-	go build $(LDFLAGS) -o $(BINDIR)/$(BINARY) $(SRCDIR)
+	go build -trimpath $(LDFLAGS) -o $(BINDIR)/$(BINARY) $(SRCDIR)
 
 build-all:
 	go build ./...
@@ -137,25 +137,30 @@ vulncheck:
 	@command -v govulncheck >/dev/null || $(RETRY) go install golang.org/x/vuln/cmd/govulncheck@$(GOVULNCHECK_VERSION)
 	govulncheck ./...
 
-# Serve the website locally for testing. Opens http://localhost:8080 in the
-# default browser. Requires Python 3 (available on macOS and most Linux distros
-# by default). Stop with Ctrl-C.
+# Build the full static website (including rendered docs/, sitemap, RSS feeds,
+# and llms.txt) into _site/.
+.PHONY: build-site
+build-site:
+	go run ./devtools/sitegen -site site -docs docs -assets assets -out _site
+
+# Serve the built website locally for testing. Opens http://localhost:8080 in
+# the default browser. Stop with Ctrl-C.
 .PHONY: serve-site
-serve-site:
+serve-site: build-site
 	@echo "→ Starting local server at http://localhost:8080"
 	@echo "  Press Ctrl-C to stop."
 	@echo ""
 	@open http://localhost:8080 2>/dev/null || true
-	python3 -m http.server 8080 -d site/
+	python3 -m http.server 8080 -d _site/
 
 release: format-check
 	@mkdir -p $(BINDIR)
-	GOOS=darwin GOARCH=amd64 go build $(LDFLAGS) -o $(BINDIR)/$(BINARY)_darwin_amd64 $(SRCDIR)
-	GOOS=darwin GOARCH=arm64 go build $(LDFLAGS) -o $(BINDIR)/$(BINARY)_darwin_arm64 $(SRCDIR)
-	GOOS=linux GOARCH=amd64 go build $(LDFLAGS) -o $(BINDIR)/$(BINARY)_linux_amd64 $(SRCDIR)
-	GOOS=linux GOARCH=arm64 go build $(LDFLAGS) -o $(BINDIR)/$(BINARY)_linux_arm64 $(SRCDIR)
-	GOOS=windows GOARCH=amd64 go build $(LDFLAGS) -o $(BINDIR)/$(BINARY)_windows_amd64.exe $(SRCDIR)
-	GOOS=windows GOARCH=arm64 go build $(LDFLAGS) -o $(BINDIR)/$(BINARY)_windows_arm64.exe $(SRCDIR)
+	GOOS=darwin GOARCH=amd64 go build -trimpath $(LDFLAGS) -o $(BINDIR)/$(BINARY)_darwin_amd64 $(SRCDIR)
+	GOOS=darwin GOARCH=arm64 go build -trimpath $(LDFLAGS) -o $(BINDIR)/$(BINARY)_darwin_arm64 $(SRCDIR)
+	GOOS=linux GOARCH=amd64 go build -trimpath $(LDFLAGS) -o $(BINDIR)/$(BINARY)_linux_amd64 $(SRCDIR)
+	GOOS=linux GOARCH=arm64 go build -trimpath $(LDFLAGS) -o $(BINDIR)/$(BINARY)_linux_arm64 $(SRCDIR)
+	GOOS=windows GOARCH=amd64 go build -trimpath $(LDFLAGS) -o $(BINDIR)/$(BINARY)_windows_amd64.exe $(SRCDIR)
+	GOOS=windows GOARCH=arm64 go build -trimpath $(LDFLAGS) -o $(BINDIR)/$(BINARY)_windows_arm64.exe $(SRCDIR)
 	cd $(BINDIR) && cp $(BINARY)_darwin_amd64 $(BINARY) && tar -czf $(BINARY)_darwin_amd64.tar.gz $(BINARY) && rm $(BINARY)
 	cd $(BINDIR) && cp $(BINARY)_darwin_arm64 $(BINARY) && tar -czf $(BINARY)_darwin_arm64.tar.gz $(BINARY) && rm $(BINARY)
 	cd $(BINDIR) && cp $(BINARY)_linux_amd64 $(BINARY) && tar -czf $(BINARY)_linux_amd64.tar.gz $(BINARY) && rm $(BINARY)

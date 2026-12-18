@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/genai-io/san/internal/infra/proc"
+	infrashell "github.com/genai-io/san/internal/infra/shell"
 )
 
 // Exercise dispatch rather than just the diagnostic helper: validation errors
@@ -32,6 +32,8 @@ func TestShellWarningDispatch(t *testing.T) {
 	}{
 		{"agent run", "--prompt is required", 0},
 		{"--print=", "--print requires a prompt", 0},
+		{"--output=json", "only supported with --print", 0},
+		{"--print=test --output=xml", "unsupported --output format", 0},
 		{"agent run --prompt test", "", 1},
 		{"--print=test", "", 1},
 		{"acp", "", 1},
@@ -57,7 +59,7 @@ func TestShellWarningDispatch(t *testing.T) {
 func TestShellFallbackWarning(t *testing.T) {
 	if os.Getenv("SAN_TEST_SHELL_WARNING") == "1" {
 		warnShellFallback()
-		fmt.Print(proc.DefaultShellName())
+		fmt.Print(infrashell.DefaultShellName())
 		return
 	}
 	if runtime.GOOS == "windows" {
